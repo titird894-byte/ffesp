@@ -1,0 +1,19 @@
+name: build
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: theos
+        run: git clone --recursive https://github.com/theos/theos.git $HOME/theos
+      - name: build
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: make package
+      - name: collect
+        run: find .theos/obj -name "*.dylib" -exec cp {} ./FFEsp.dylib \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FFEsp
+          path: FFEsp.dylib
