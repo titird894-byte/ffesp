@@ -1,0 +1,5 @@
+Package: com.tu.ffesp
+Name: FFEsp
+Version: 0.1
+Architecture: iphoneos-arm64
+Depends: mobilesubstrate
