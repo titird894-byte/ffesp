@@ -1,0 +1,20 @@
+name: build3
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          brew install ldid || true
+      - name: build
+        run: make
+      - name: collect
+        run: find .theos/obj -name "*.dylib" -exec cp {} ./FFEsp.dylib \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FFEsp
+          path: FFEsp.dylib
