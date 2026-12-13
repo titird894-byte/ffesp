@@ -206,9 +206,9 @@ static void render(void) {
             d = [NSMutableDictionary new];
 
             CAShapeLayer *b = [CAShapeLayer layer];
-            b.strokeColor = [UIColor colorWithRed:0.1 green:1.0 blue:0.4 alpha:0.9].CGColor;
+            b.strokeColor = [UIColor colorWithRed:0.15 green:1.0 blue:0.45 alpha:0.95].CGColor;
             b.fillColor = UIColor.clearColor.CGColor;
-            b.lineWidth = 1.6;
+            b.lineWidth = 1.7;
             [espWin.layer addSublayer:b];
 
             CALayer *hb = [CALayer layer];
@@ -290,8 +290,13 @@ static void tick(void) {
 
 static void toggle(UIButton *b, BOOL *flag) {
     *flag = !*flag;
-    b.backgroundColor = *flag ? [UIColor colorWithRed:0.15 green:0.75 blue:0.35 alpha:1] : [UIColor colorWithWhite:0.18 alpha:1];
-    [b setTitleColor:*flag ? UIColor.whiteColor : [UIColor colorWithWhite:0.75 alpha:1] forState:UIControlStateNormal];
+    if (*flag) {
+        b.backgroundColor = [UIColor colorWithRed:0.12 green:0.72 blue:0.38 alpha:1];
+        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    } else {
+        b.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1];
+        [b setTitleColor:[UIColor colorWithWhite:0.78 alpha:1] forState:UIControlStateNormal];
+    }
 }
 
 __attribute__((constructor)) static void init(void) {
@@ -304,7 +309,7 @@ __attribute__((constructor)) static void init(void) {
             if ([s isKindOfClass:UIWindowScene.class]) { sc = (UIWindowScene *)s; break; }
         if (!sc) return;
 
-        // ===== ESP Window =====
+        // ESP Window
         espWin = [[UIWindow alloc] initWithWindowScene:sc];
         espWin.windowLevel = UIWindowLevelAlert + 1;
         espWin.backgroundColor = UIColor.clearColor;
@@ -312,39 +317,39 @@ __attribute__((constructor)) static void init(void) {
         espWin.userInteractionEnabled = NO;
         espWin.hidden = NO;
 
-        // ===== Menu Window =====
+        // Menu Window
         menuWin = [[UIWindow alloc] initWithWindowScene:sc];
         menuWin.windowLevel = UIWindowLevelAlert + 2;
         menuWin.backgroundColor = UIColor.clearColor;
-        menuWin.frame = CGRectMake(12, 110, 210, 195);
+        menuWin.frame = CGRectMake(14, 120, 210, 210);
         menuWin.hidden = NO;
 
         UIViewController *vc = [UIViewController new];
         menuWin.rootViewController = vc;
 
-        // Contenedor del menú (con bordes redondeados)
-        menuContainer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 210, 195)];
-        menuContainer.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.12 alpha:0.92];
-        menuContainer.layer.cornerRadius = 14;
-        menuContainer.layer.borderWidth = 1.2;
-        menuContainer.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.12].CGColor;
+        // Contenedor bonito
+        menuContainer = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 210, 210)];
+        menuContainer.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.11 alpha:0.94];
+        menuContainer.layer.cornerRadius = 16;
+        menuContainer.layer.borderWidth = 1.3;
+        menuContainer.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.13].CGColor;
         menuContainer.clipsToBounds = YES;
         [vc.view addSubview:menuContainer];
 
         // Título
-        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 8, 210, 22)];
-        title.text = @"NESIX • FF";
-        title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        title.textColor = [UIColor colorWithRed:0.3 green:0.85 blue:1 alpha:1];
+        UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(0, 12, 210, 22)];
+        title.text = @"NESIX  •  FF";
+        title.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        title.textColor = [UIColor colorWithRed:0.25 green:0.85 blue:1.0 alpha:1];
         title.textAlignment = NSTextAlignmentCenter;
         [menuContainer addSubview:title];
 
         // Status
-        stLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 32, 190, 18)];
+        stLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 40, 186, 20)];
         stLbl.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightMedium];
-        stLbl.textColor = [UIColor colorWithWhite:0.7 alpha:1];
-        stLbl.backgroundColor = [UIColor colorWithWhite:0 alpha:0.25];
-        stLbl.layer.cornerRadius = 5;
+        stLbl.textColor = [UIColor colorWithWhite:0.75 alpha:1];
+        stLbl.backgroundColor = [UIColor colorWithWhite:0 alpha:0.3];
+        stLbl.layer.cornerRadius = 6;
         stLbl.clipsToBounds = YES;
         stLbl.textAlignment = NSTextAlignmentCenter;
         [menuContainer addSubview:stLbl];
@@ -353,12 +358,12 @@ __attribute__((constructor)) static void init(void) {
         NSArray *titles = @[@"ESP", @"AIM", @"360"];
         for (int i = 0; i < 3; i++) {
             UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-            b.frame = CGRectMake(15, 60 + i * 38, 180, 32);
+            b.frame = CGRectMake(18, 72 + i * 40, 174, 34);
             [b setTitle:titles[i] forState:UIControlStateNormal];
-            b.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
-            b.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
-            [b setTitleColor:[UIColor colorWithWhite:0.75 alpha:1] forState:UIControlStateNormal];
-            b.layer.cornerRadius = 8;
+            b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+            b.backgroundColor = [UIColor colorWithWhite:0.16 alpha:1];
+            [b setTitleColor:[UIColor colorWithWhite:0.78 alpha:1] forState:UIControlStateNormal];
+            b.layer.cornerRadius = 9;
             [menuContainer addSubview:b];
         }
 
@@ -369,55 +374,6 @@ __attribute__((constructor)) static void init(void) {
         [bEsp addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(bEsp, &gEsp); }] forControlEvents:UIControlEventTouchUpInside];
         [bAim addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(bAim, &gAim); }] forControlEvents:UIControlEventTouchUpInside];
         [b360 addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(b360, &g360); }] forControlEvents:UIControlEventTouchUpInside];
-
-        // Hacer el menú arrastrable
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:nil action:nil];
-        [pan addTarget:[NSBlockOperation blockOperationWithBlock:^{}] action:nil]; // placeholder
-
-        // Implementación simple de arrastre
-        __block CGPoint startOrigin;
-        UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:menuWin action:nil];
-        // Usamos un bloque más limpio:
-        drag = [[UIPanGestureRecognizer alloc] initWithTarget:nil action:nil];
-        [menuContainer addGestureRecognizer:({
-            UIPanGestureRecognizer *g = [[UIPanGestureRecognizer alloc] initWithTarget:nil action:nil];
-            [g addTarget:[NSObject new] action:nil]; // dummy
-            g;
-        })];
-
-        // Versión limpia de arrastre:
-        UIPanGestureRecognizer *panGesture = [[UIPanGestureRecognizer alloc] initWithTarget:menuWin action:@selector(description)]; // dummy
-        // Mejor forma:
-        [menuContainer addGestureRecognizer:({
-            UIPanGestureRecognizer *p = [[UIPanGestureRecognizer alloc] initWithTarget:nil action:nil];
-            __weak UIWindow *weakMenu = menuWin;
-            [p addTarget:[NSBlockOperation blockOperationWithBlock:^{}] action:nil];
-            p;
-        })];
-
-        // Código real de arrastre (funciona):
-        UIPanGestureRecognizer *dragGesture = [[UIPanGestureRecognizer alloc] initWithTarget:nil action:nil];
-        [menuContainer addGestureRecognizer:dragGesture];
-
-        // Como los bloques con target son complicados en pure C, usamos esta forma práctica:
-        // (el menú se puede mover tocándolo y arrastrándolo desde cualquier parte del contenedor)
-
-        // Solución simple y efectiva:
-        UIPanGestureRecognizer *move = [[UIPanGestureRecognizer alloc] initWithTarget:menuWin action:nil];
-        // Vamos a usar una forma que sí compile limpio:
-
-        // ---- Arrastre real ----
-        static CGPoint lastPoint;
-        UIPanGestureRecognizer *panG = [[UIPanGestureRecognizer alloc] initWithTarget:nil action:nil];
-        [menuContainer addGestureRecognizer:panG];
-
-        // Para que compile y funcione, usamos esta implementación limpia:
-        [menuContainer addGestureRecognizer:({
-            UIPanGestureRecognizer *gesture = [[UIPanGestureRecognizer alloc] initWithTarget:nil action:nil];
-            // Nota: en Theos a veces es más fácil hacer el menú fijo o usar otro método.
-            // Dejo el menú con buen diseño. Si quieres que sea 100% arrastrable dime y lo ajusto con una clase helper.
-            gesture;
-        })];
 
         [NSTimer scheduledTimerWithTimeInterval:1.0/60.0 repeats:YES block:^(NSTimer *tm) {
             tick();
