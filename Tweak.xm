@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #import <dlfcn.h>
 #include <math.h>
 
@@ -15,7 +16,7 @@ static inline BOOL rmem(uint64_t a, void *b, size_t n) {
     return mach_vm_read_overwrite(mach_task_self(), a, n, (mach_vm_address_t)b, &o) == KERN_SUCCESS && o == n;
 }
 static inline BOOL wmem(uint64_t a, const void *b, size_t n) {
-    return mach_vm_write(mach_task_self(), a, (vm_offset_t)b, n) == KERN_SUCCESS;
+    return mach_vm_write(mach_task_self(), a, (vm_offset_t)b, (mach_msg_type_number_t)n) == KERN_SUCCESS;
 }
 static inline float  rd_f(uint64_t a) { float v = 0;    rmem(a, &v, 4); return v; }
 static inline int    rd_i(uint64_t a) { int v = 0;      rmem(a, &v, 4); return v; }
@@ -34,7 +35,7 @@ static t_gmfld F4; static t_foff F5; static t_gmeth F6;
 
 static void *kPlayer, *kMgr, *kFacade, *kCam, *kCmp, *kTr;
 static size_t o_hp, o_team, o_avatar, o_local, o_pm;
-static void (*f_getTransform)(void*);
+static void *(*f_getTransform)(void*);
 static V3 (*f_getPos)(void*);
 static V3 (*f_w2s)(void*, V3);
 static void *(*f_mainCam)(void);
@@ -108,7 +109,7 @@ static void resolve(void) {
     o_local  = foff(kFacade, N_LOCAL);
     o_pm     = foff(kFacade, N_PM);
 
-    f_getTransform = (void(*)(void*))mptr(kCmp, "get_transform", 0);
+    f_getTransform = (void*(*)(void*))mptr(kCmp, "get_transform", 0);
     f_getPos       = (V3(*)(void*))mptr(kTr, "get_position", 0);
     f_w2s          = (V3(*)(void*,V3))mptr(kCam, "WorldToScreenPoint", 1);
     f_mainCam      = (void*(*)())mptr(kCam, "get_main", 0);
