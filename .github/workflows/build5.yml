@@ -1,0 +1,26 @@
+name: build5
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          brew install ldid || true
+      - name: construir
+        run: make 2>&1 | tee build.log || true
+      - name: errores
+        run: |
+          grep -m 6 -i "error:" build.log | while IFS= read -r l; do echo "::error::$l"; done
+      - name: collect
+        run: |
+          N=$(find .theos/obj -name "*.dylib" | wc -l)
+          if [ "$N" -eq 0 ]; then echo "::error::no se genero dylib"; exit 1; fi
+          find .theos/obj -name "*.dylib" -exec cp {} ./FFEsp.dylib \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FFEsp
+          path: FFEsp.dylib
