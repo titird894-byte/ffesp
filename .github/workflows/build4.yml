@@ -1,0 +1,30 @@
+name: build4
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: theos
+        run: |
+          git clone --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          brew install ldid || true
+      - name: construir
+        id: b
+        continue-on-error: true
+        run: make 2>&1 | tee build.log
+      - name: errores
+        run: |
+          grep -m 6 -i "error:" build.log | while IFS= read -r l; do echo "::error::$l"; done
+      - name: collect
+        if: steps.b.outcome == 'success'
+        run: find .theos/obj -name "*.dylib" -exec cp {} ./FFEsp.dylib \;
+      - uses: actions/upload-artifact@v4
+        if: steps.b.outcome == 'success'
+        with:
+          name: FFEsp
+          path: FFEsp.dylib
+      - name: fallo
+        if: steps.b.outcome == 'failure'
+        run: exit 1
