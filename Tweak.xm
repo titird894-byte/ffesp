@@ -10,11 +10,18 @@
 
 typedef struct { float x, y, z; } V3;
 
+// ===== Memory helpers =====
+static inline BOOL rmem(uint64_t a, void *b, size_t s) {
+    vm_size_t o = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)a, s, (vm_address_t)b, &o) == KERN_SUCCESS && o == s;
+}
+
 static inline float  rd_f(uint64_t a) { float v = 0;    rmem(a, &v, 4); return v; }
 static inline int    rd_i(uint64_t a) { int v = 0;      rmem(a, &v, 4); return v; }
 static inline void  *rd_p(uint64_t a) { void *v = NULL; rmem(a, &v, 8); return v; }
 static inline size_t rd_z(uint64_t a) { size_t v = 0;   rmem(a, &v, 8); return v; }
 
+// ===== IL2CPP types =====
 typedef void** (*t_gasm)(void*, size_t*);
 typedef void*  (*t_gimg)(void*);
 typedef void*  (*t_gcls)(void*, const char*, const char*);
@@ -33,10 +40,9 @@ static V3 (*f_w2s)(void*, V3);
 static void *(*f_mainCam)(void);
 static void (*f_setAim)(void*, V3);
 static void *m_fire;
-static BOOL rdy = NO, gEsp = NO, gAim = NO, g360 = NO;
+static BOOL rdy = NO, gAim = NO, g360 = NO;
 static NSString *gStatus = @"...";
-static NSMutableDictionary *gViews;
-static UIWindow *espWin, *menuWin;
+static UIWindow *menuWin;
 static UILabel *stLbl;
 
 static const char *N_PLAYER[]  = {"Player", NULL};
@@ -65,6 +71,7 @@ static void *find_class(const char **names) {
     }
     return NULL;
 }
+
 static size_t foff(void *k, const char **names) {
     if (!k) return 0;
     for (int i = 0; names[i]; i++) {
@@ -73,6 +80,7 @@ static size_t foff(void *k, const char **names) {
     }
     return 0;
 }
+
 static void *mptr(void *k, const char *n, int c) {
     if (!k) return NULL;
     void *m = F6(k, n, c);
@@ -117,8 +125,7 @@ static void resolve(void) {
 static inline void *av(void *p) { return o_avatar ? rd_p((uint64_t)p + o_avatar) : p; }
 
 static V3 pos_of(void *p) {
-    V3 r;
-    r.x = 0; r.y = 0; r.z = 0;
+    V3 r = {0, 0, 0};
     void *a = av(p);
     if (!a) return r;
     void *t = f_getTransform(a);
@@ -126,11 +133,13 @@ static V3 pos_of(void *p) {
     if (!t) return r;
     return f_getPos(t);
 }
+
 static float hp_of(void *p) {
     if (!o_hp) return 100;
     float h = rd_f((uint64_t)av(p) + o_hp);
     return (h > 0 && h <= 100) ? h : 0;
 }
+
 static void *local(void) { return o_local ? rd_p((uint64_t)kFacade + o_local) : NULL; }
 
 static int enemies(void *lp, void **out, int max) {
@@ -162,83 +171,28 @@ static V3 rot_to(V3 a, V3 b) {
     return r;
 }
 
-static void render(void) {
-    void *lp = local();
-    void *cam = f_mainCam ? f_mainCam() : NULL;
-    if (!lp || !cam) return;
-    void *e[64];
-    int n = enemies(lp, e, 64);
-    NSMutableSet *used = [NSMutableSet new];
-    int i;
-    for (i = 0; i < n; i++) {
-        V3 f = pos_of(e[i]);
-        if (f.x == 0 && f.y == 0) continue;
-        V3 h = f;
-        h.y += 1.75f;
-        V3 sf = f_w2s(cam, f);
-        V3 sh = f_w2s(cam, h);
-        if (sf.z < 0 || sh.z < 0) continue;
-        float hh = fabsf(sf.y - sh.y);
-        if (hh < 8) continue;
-        float ww = hh * 0.55f;
-        NSNumber *key = [NSNumber numberWithUnsignedLongLong:(uintptr_t)e[i]];
-        NSMutableDictionary *d = [gViews objectForKey:key];
-        if (!d) {
-            d = [NSMutableDictionary new];
-            CAShapeLayer *b = [CAShapeLayer layer];
-            b.strokeColor = UIColor.greenColor.CGColor;
-            b.fillColor = UIColor.clearColor.CGColor;
-            b.lineWidth = 1.5;
-            [espWin.layer addSublayer:b];
-            CALayer *hb = [CALayer layer];
-            hb.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6].CGColor;
-            [espWin.layer addSublayer:hb];
-            CALayer *hf = [CALayer layer];
-            [espWin.layer addSublayer:hf];
-            [d setObject:b forKey:@"b"];
-            [d setObject:hb forKey:@"hb"];
-            [d setObject:hf forKey:@"hf"];
-            [gViews setObject:d forKey:key];
-        }
-        CGRect r = CGRectMake(sh.x - ww/2, sh.y, ww, hh);
-        CAShapeLayer *bl = [d objectForKey:@"b"];
-        bl.path = [UIBezierPath bezierPathWithRect:r].CGPath;
-        float hp = hp_of(e[i]);
-        float bh = hh * (hp / 100.f);
-        CALayer *hbg = [d objectForKey:@"hb"];
-        hbg.frame = CGRectMake(r.origin.x - 5, r.origin.y, 3, hh);
-        CALayer *hfl = [d objectForKey:@"hf"];
-        hfl.frame = CGRectMake(r.origin.x - 5, r.origin.y + (hh - bh), 3, bh);
-        hfl.backgroundColor = (hp > 50 ? UIColor.greenColor : hp > 25 ? UIColor.yellowColor : UIColor.redColor).CGColor;
-        [used addObject:key];
-    }
-    NSArray *keys = [gViews allKeys];
-    for (NSNumber *k in keys) {
-        if ([used containsObject:k]) continue;
-        NSDictionary *d = [gViews objectForKey:k];
-        [[d objectForKey:@"b"] removeFromSuperlayer];
-        [[d objectForKey:@"hb"] removeFromSuperlayer];
-        [[d objectForKey:@"hf"] removeFromSuperlayer];
-        [gViews removeObjectForKey:k];
-    }
-}
-
+// ===== AIMBOT =====
 static void aim(void) {
     void *lp = local();
     if (!lp || !f_setAim) return;
     V3 me = pos_of(lp);
     if (me.x == 0 && me.y == 0) return;
+
     void *e[64];
     int n = enemies(lp, e, 64);
     void *best = NULL;
     float bd = g360 ? 150.f : 60.f;
-    int i;
-    for (i = 0; i < n; i++) {
+
+    for (int i = 0; i < n; i++) {
         V3 t = pos_of(e[i]);
         float dx = t.x - me.x, dy = t.y - me.y, dz = t.z - me.z;
         float d = sqrtf(dx*dx + dy*dy + dz*dz);
-        if (d < bd) { bd = d; best = e[i]; }
+        if (d < bd) {
+            bd = d;
+            best = e[i];
+        }
     }
+
     if (!best) return;
     f_setAim(lp, rot_to(me, pos_of(best)));
     if (m_fire) ((void(*)(void*))m_fire)(lp);
@@ -247,7 +201,6 @@ static void aim(void) {
 static void tick(void) {
     if (!rdy) return;
     stLbl.text = gStatus;
-    if (gEsp) render();
     if (gAim) aim();
 }
 
@@ -259,23 +212,16 @@ static void toggle(UIButton *b, BOOL *flag) {
 __attribute__((constructor)) static void init(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         resolve();
-        gViews = [NSMutableDictionary new];
+
         UIWindowScene *sc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
             if ([s isKindOfClass:UIWindowScene.class]) { sc = (UIWindowScene*)s; break; }
         if (!sc) return;
 
-        espWin = [[UIWindow alloc] initWithWindowScene:sc];
-        espWin.windowLevel = UIWindowLevelAlert + 1;
-        espWin.backgroundColor = UIColor.clearColor;
-        espWin.rootViewController = [UIViewController new];
-        espWin.userInteractionEnabled = NO;
-        espWin.hidden = NO;
-
         menuWin = [[UIWindow alloc] initWithWindowScene:sc];
         menuWin.windowLevel = UIWindowLevelAlert + 2;
         menuWin.backgroundColor = UIColor.clearColor;
-        menuWin.frame = CGRectMake(10, 100, 190, 170);
+        menuWin.frame = CGRectMake(10, 100, 190, 120);
         UIViewController *vc = [UIViewController new];
         menuWin.rootViewController = vc;
         menuWin.hidden = NO;
@@ -286,21 +232,21 @@ __attribute__((constructor)) static void init(void) {
         stLbl.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7];
         [vc.view addSubview:stLbl];
 
-        NSArray *t = @[@"ESP", @"AIM", @"360"];
-        int i;
-        for (i = 0; i < 3; i++) {
+        // Solo AIM y 360
+        NSArray *titles = @[@"AIM", @"360"];
+        for (int i = 0; i < 2; i++) {
             UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
             b.frame = CGRectMake(0, 24 + i * 32, 90, 28);
-            [b setTitle:[t objectAtIndex:i] forState:UIControlStateNormal];
+            [b setTitle:titles[i] forState:UIControlStateNormal];
             b.backgroundColor = UIColor.whiteColor;
             [vc.view addSubview:b];
         }
-        UIButton *b0 = [[vc.view subviews] objectAtIndex:1];
-        UIButton *b1 = [[vc.view subviews] objectAtIndex:2];
-        UIButton *b2 = [[vc.view subviews] objectAtIndex:3];
-        [b0 addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(b0, &gEsp); }] forControlEvents:UIControlEventTouchUpInside];
-        [b1 addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(b1, &gAim); }] forControlEvents:UIControlEventTouchUpInside];
-        [b2 addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(b2, &g360); }] forControlEvents:UIControlEventTouchUpInside];
+
+        UIButton *bAim = [[vc.view subviews] objectAtIndex:1];
+        UIButton *b360 = [[vc.view subviews] objectAtIndex:2];
+
+        [bAim addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(bAim, &gAim); }] forControlEvents:UIControlEventTouchUpInside];
+        [b360 addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(b360, &g360); }] forControlEvents:UIControlEventTouchUpInside];
 
         [NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *tm){ tick(); }];
     });
