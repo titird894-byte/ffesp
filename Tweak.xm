@@ -1,7 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <dlfcn.h>
 #include <math.h>
 
@@ -11,13 +10,6 @@
 
 typedef struct { float x, y, z; } V3;
 
-static inline BOOL rmem(uint64_t a, void *b, size_t n) {
-    mach_vm_size_t o = 0;
-    return mach_vm_read_overwrite(mach_task_self(), a, n, (mach_vm_address_t)b, &o) == KERN_SUCCESS && o == n;
-}
-static inline BOOL wmem(uint64_t a, const void *b, size_t n) {
-    return mach_vm_write(mach_task_self(), a, (vm_offset_t)b, (mach_msg_type_number_t)n) == KERN_SUCCESS;
-}
 static inline float  rd_f(uint64_t a) { float v = 0;    rmem(a, &v, 4); return v; }
 static inline int    rd_i(uint64_t a) { int v = 0;      rmem(a, &v, 4); return v; }
 static inline void  *rd_p(uint64_t a) { void *v = NULL; rmem(a, &v, 8); return v; }
