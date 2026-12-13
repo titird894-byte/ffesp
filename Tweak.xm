@@ -2,8 +2,11 @@
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach.h>
 #import <dlfcn.h>
-#include <string.h>
 #include <math.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 typedef struct { float x, y, z; } V3;
 
@@ -14,11 +17,10 @@ static inline BOOL rmem(uint64_t a, void *b, size_t n) {
 static inline BOOL wmem(uint64_t a, const void *b, size_t n) {
     return mach_vm_write(mach_task_self(), a, (vm_offset_t)b, n) == KERN_SUCCESS;
 }
-static inline float  rd_f(uint64_t a) { float v = 0;   rmem(a, &v, 4); return v; }
-static inline int    rd_i(uint64_t a) { int v = 0;     rmem(a, &v, 4); return v; }
+static inline float  rd_f(uint64_t a) { float v = 0;    rmem(a, &v, 4); return v; }
+static inline int    rd_i(uint64_t a) { int v = 0;      rmem(a, &v, 4); return v; }
 static inline void  *rd_p(uint64_t a) { void *v = NULL; rmem(a, &v, 8); return v; }
-static inline size_t rd_z(uint64_t a) { size_t v = 0;  rmem(a, &v, 8); return v; }
-static inline void   wr_v3(uint64_t a, V3 v) { wmem(a, &v, 12); }
+static inline size_t rd_z(uint64_t a) { size_t v = 0;   rmem(a, &v, 8); return v; }
 
 typedef void** (*t_gasm)(void*, size_t*);
 typedef void*  (*t_gimg)(void*);
@@ -122,7 +124,8 @@ static void resolve(void) {
 static inline void *av(void *p) { return o_avatar ? rd_p((uint64_t)p + o_avatar) : p; }
 
 static V3 pos_of(void *p) {
-    V3 r = {0, 0, 0};
+    V3 r;
+    r.x = 0; r.y = 0; r.z = 0;
     void *a = av(p);
     if (!a) return r;
     void *t = f_getTransform(a);
@@ -173,10 +176,12 @@ static void render(void) {
     void *e[64];
     int n = enemies(lp, e, 64);
     NSMutableSet *used = [NSMutableSet new];
-    for (int i = 0; i < n; i++) {
+    int i;
+    for (i = 0; i < n; i++) {
         V3 f = pos_of(e[i]);
         if (f.x == 0 && f.y == 0) continue;
-        V3 h = f; h.y += 1.75f;
+        V3 h = f;
+        h.y += 1.75f;
         V3 sf = f_w2s(cam, f);
         V3 sh = f_w2s(cam, h);
         if (sf.z < 0 || sh.z < 0) continue;
@@ -203,13 +208,15 @@ static void render(void) {
             [gViews setObject:d forKey:key];
         }
         CGRect r = CGRectMake(sh.x - ww/2, sh.y, ww, hh);
-        ((CAShapeLayer*)[d objectForKey:@"b"]).path = [UIBezierPath bezierPathWithRect:r].CGPath;
+        CAShapeLayer *bl = [d objectForKey:@"b"];
+        bl.path = [UIBezierPath bezierPathWithRect:r].CGPath;
         float hp = hp_of(e[i]);
         float bh = hh * (hp / 100.f);
-        ((CALayer*)[d objectForKey:@"hb"]).frame = CGRectMake(r.origin.x - 5, r.origin.y, 3, hh);
-        CALayer *hf = [d objectForKey:@"hf"];
-        hf.frame = CGRectMake(r.origin.x - 5, r.origin.y + (hh - bh), 3, bh);
-        hf.backgroundColor = (hp > 50 ? UIColor.greenColor : hp > 25 ? UIColor.yellowColor : UIColor.redColor).CGColor;
+        CALayer *hbg = [d objectForKey:@"hb"];
+        hbg.frame = CGRectMake(r.origin.x - 5, r.origin.y, 3, hh);
+        CALayer *hfl = [d objectForKey:@"hf"];
+        hfl.frame = CGRectMake(r.origin.x - 5, r.origin.y + (hh - bh), 3, bh);
+        hfl.backgroundColor = (hp > 50 ? UIColor.greenColor : hp > 25 ? UIColor.yellowColor : UIColor.redColor).CGColor;
         [used addObject:key];
     }
     NSArray *keys = [gViews allKeys];
@@ -232,14 +239,14 @@ static void aim(void) {
     int n = enemies(lp, e, 64);
     void *best = NULL;
     float bd = g360 ? 150.f : 60.f;
-    for (int i = 0; i < n; i++) {
+    int i;
+    for (i = 0; i < n; i++) {
         V3 t = pos_of(e[i]);
         float dx = t.x - me.x, dy = t.y - me.y, dz = t.z - me.z;
         float d = sqrtf(dx*dx + dy*dy + dz*dz);
         if (d < bd) { bd = d; best = e[i]; }
     }
     if (!best) return;
-    wr_v3((uint64_t)0, (V3){0,0,0});
     f_setAim(lp, rot_to(me, pos_of(best)));
     if (m_fire) ((void(*)(void*))m_fire)(lp);
 }
@@ -287,13 +294,13 @@ __attribute__((constructor)) static void init(void) {
         [vc.view addSubview:stLbl];
 
         NSArray *t = @[@"ESP", @"AIM", @"360"];
-        for (int i = 0; i < 3; i++) {
+        int i;
+        for (i = 0; i < 3; i++) {
             UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
             b.frame = CGRectMake(0, 24 + i * 32, 90, 28);
             [b setTitle:[t objectAtIndex:i] forState:UIControlStateNormal];
             b.backgroundColor = UIColor.whiteColor;
             [vc.view addSubview:b];
-            if (i == 0) [b addTarget:vc action:@selector(x) forControlEvents:UIControlEventTouchUpInside];
         }
         UIButton *b0 = [[vc.view subviews] objectAtIndex:1];
         UIButton *b1 = [[vc.view subviews] objectAtIndex:2];
