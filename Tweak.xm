@@ -246,7 +246,7 @@ static BOOL install_bypass(void) {
                 if (best) { best.box = freshT.box; best.seen = now; best.live = YES; }
                 else { freshT.seen = now; [self.targets addObject:freshT]; }
             }
-            NSIndexSet *dead = [self.targets indexesOfObjectsPassingTest:^BOOL(VNTarget *t, NSUInteger i, __unused BOOL *stop) {
+            NSIndexSet *dead = [self.targets indexesOfObjectsPassingTest:^BOOL(VNTarget *t, NSUInteger i, BOOL *stop) {
                 return now - t.seen > 2.5;
             }];
             [self.targets removeObjectsAtIndexes:dead];
@@ -407,7 +407,7 @@ static BOOL install_bypass(void) {
         CGPoint head = CGPointMake(CGRectGetMidX(t.box), CGRectGetMinY(t.box));
         [[col colorWithAlphaComponent:0.5] setStroke];
         UIBezierPath *ln = [UIBezierPath bezierPath];
-        [ln moveToPoint:ch]; [ln addToPoint:head]; ln.lineWidth = 0.7; [ln stroke];
+        [ln moveToPoint:ch]; [ln addLineToPoint:head]; ln.lineWidth = 0.7; [ln stroke];
     }
 }
 @end
@@ -616,7 +616,7 @@ static VNTarget *nearest(CGPoint from, CGFloat radius) {
                     [self sendEvent:event];
                 }
             }
-        } @catch (__unused NSException *e) {
+        } @catch (NSException *e) {
         } @finally { gReplaying = NO; }
     });
 }
