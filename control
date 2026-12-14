@@ -1,5 +1,9 @@
-Package: com.tu.ffesp
-Name: FFEsp
-Version: 0.1
+Package: com.titird.ffesp
+Name: ffesp
+Version: 1.0.0
 Architecture: iphoneos-arm64
+Description: Panel Free Fire iOS
+Maintainer: titird894
+Author: titird894
+Section: Tweaks
 Depends: mobilesubstrate
