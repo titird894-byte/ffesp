@@ -1,0 +1,28 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Theos
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git $HOME/theos
+          brew install ldid dpkg xz
+      - name: Build rootless
+        run: |
+          export THEOS=$HOME/theos
+          make clean package ROOTLESS=1
+          mkdir -p out && cp packages/*.deb out/ || true
+      - name: Build rootful
+        run: |
+          export THEOS=$HOME/theos
+          make clean package ROOTLESS=0
+          cp packages/*.deb out/ || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffesp-deb
+          path: out/*.deb
