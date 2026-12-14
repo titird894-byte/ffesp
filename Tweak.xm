@@ -29,8 +29,10 @@
 @property (nonatomic, assign) BOOL frameOK;
 @property (nonatomic, assign) BOOL anyPixel;
 @property (nonatomic, assign) NSUInteger frames;
+@property (nonatomic, assign) CFTimeInterval startedAt;
 @property (nonatomic, assign) CGSize outSize;
 + (instancetype)shared;
+- (BOOL)running;
 - (void)start;
 - (void)stop;
 - (NSArray<VNTarget *> *)snap;
@@ -51,6 +53,7 @@
     }
     return self;
 }
+- (BOOL)running { return self.timer != nil; }
 - (NSArray<VNTarget *> *)snap {
     @synchronized (self) { return self.targets.copy; }
 }
@@ -148,10 +151,15 @@
 }
 
 - (UIView *)gameView {
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (app.applicationState != UIApplicationStateActive) return nil;
+    for (UIWindow *w in app.windows) {
         if (w.hidden || w.alpha < 0.01) continue;
         if (w.windowLevel != UIWindowLevelNormal) continue;
         if (w.bounds.size.width < 300) continue;
+        if (@available(iOS 13.0, *)) {
+            if (w.windowScene && w.windowScene.activationState != UISceneActivationStateForegroundActive) continue;
+        }
         return w.rootViewController.view;
     }
     return nil;
@@ -159,27 +167,39 @@
 
 - (void)capture:(UIView *)src {
     if (self.busy || !src || !src.window || src.bounds.size.width < 100) return;
+    if (CACurrentMediaTime() - self.startedAt < 2.0) return;
+
     self.busy = YES;
-    CGFloat sc = self.outSize.width / src.bounds.size.width;
-    CGSize size = CGSizeMake(floor(src.bounds.size.width * sc), floor(src.bounds.size.height * sc));
-    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat defaultFormat];
-    f.scale = 1; f.opaque = YES;
-    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:size format:f];
-    UIImage *snap = [r imageWithActions:^(UIGraphicsImageRendererContext *c) {
-        [src drawViewHierarchyInRect:(CGRect){CGPointZero, size} afterScreenUpdates:NO];
-    }];
-    if (!snap.CGImage) { self.busy = NO; self.frameOK = NO; return; }
-    self.frameOK = YES;
-    CGImageRef copy = CGImageCreateCopy(snap.CGImage);
-    if (!copy) { self.busy = NO; return; }
-    dispatch_async(self.queue, ^{
-        [self process:copy];
-        CGImageRelease(copy);
-    });
+    @try {
+        CGFloat sc = self.outSize.width / src.bounds.size.width;
+        CGSize size = CGSizeMake(floor(src.bounds.size.width * sc), floor(src.bounds.size.height * sc));
+        if (size.width < 32 || size.height < 32) { self.busy = NO; return; }
+
+        UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat defaultFormat];
+        f.scale = 1; f.opaque = YES;
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:size format:f];
+        UIImage *snap = [r imageWithActions:^(UIGraphicsImageRendererContext *c) {
+            [src drawViewHierarchyInRect:(CGRect){CGPointZero, size} afterScreenUpdates:NO];
+        }];
+        if (!snap.CGImage) { self.busy = NO; self.frameOK = NO; return; }
+        self.frameOK = YES;
+
+        CGImageRef copy = CGImageCreateCopy(snap.CGImage);
+        if (!copy) { self.busy = NO; return; }
+        dispatch_async(self.queue, ^{
+            @autoreleasepool {
+                [self process:copy];
+                CGImageRelease(copy);
+            }
+        });
+    } @catch (NSException *e) {
+        self.busy = NO;
+    }
 }
 
 - (void)start {
     if (self.timer) return;
+    self.startedAt = CACurrentMediaTime();
     self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(self.timer, DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC, 35 * NSEC_PER_MSEC);
     __weak VNVision *weak = self;
@@ -194,6 +214,8 @@
     if (!self.timer) return;
     dispatch_source_cancel(self.timer);
     self.timer = nil;
+    self.busy = NO;
+    @synchronized (self) { [self.targets removeAllObjects]; }
 }
 @end
 
@@ -307,6 +329,7 @@ static void collapse(BOOL c) {
 static NSString *info_text(void) {
     return [NSString stringWithFormat:
             @"VISION: %@\n"
+            @"ENGINE: %@\n"
             @"FRAMES: %lu\n"
             @"TARGETS: %lu\n"
             @"TOUCH HOOK: %@\n"
@@ -315,6 +338,7 @@ static NSString *info_text(void) {
             @"FIRE: %@\n"
             @"SMOOTH: %.2f",
             okAim ? @"OK" : @"FAIL",
+            VNVision.shared.running ? @"RUNNING" : @"STOPPED",
             (unsigned long)VNVision.shared.frames,
             (unsigned long)VNVision.shared.snap.count,
             gTouchSeen ? @"OK" : @"IDLE",
@@ -325,6 +349,11 @@ static NSString *info_text(void) {
 
 static void tick(void) {
     gTick++;
+
+    BOOL want = gAim || gSend || gTake || gBox;
+    if (want && !VNVision.shared.running) [VNVision.shared start];
+    if (!want && VNVision.shared.running) [VNVision.shared stop];
+
     if ((gTick % 30) == 0) {
         VNVision *v = VNVision.shared;
         okAim = v.frameOK && v.frames > 0;
@@ -332,9 +361,10 @@ static void tick(void) {
     }
     if (CACurrentMediaTime() > flashUntil && stLbl) {
         stLbl.textColor = UIColor.lightGrayColor;
-        stLbl.text = okAim
-            ? [NSString stringWithFormat:@"VISION OK - %lu TARGETS", (unsigned long)VNVision.shared.snap.count]
-            : @"VISION STARTING...";
+        stLbl.text = want
+            ? (okAim ? [NSString stringWithFormat:@"VISION OK - %lu TARGETS", (unsigned long)VNVision.shared.snap.count]
+                     : @"VISION STARTING...")
+            : @"IDLE - TODO APAGADO";
     }
     if (infoLbl && gTab == 2 && (gTick % 10) == 0) infoLbl.text = info_text();
     if (smoothLbl && (gTick % 10) == 0)
@@ -343,7 +373,7 @@ static void tick(void) {
     if (overlay) {
         overlay.showCross = gBox;
         overWin.hidden = !gBox;
-        [overlay setNeedsDisplay];
+        if (gBox) [overlay setNeedsDisplay];
     }
 }
 
@@ -372,39 +402,48 @@ static VNTarget *nearest(CGPoint from, CGFloat radius) {
     if (!gAim && !gSend && !gTake) return pt;
     if (!view || view.bounds.size.width < 100) return pt;
 
-    NSValue *key = [NSValue valueWithNonretainedObject:self];
-    if (!gStarts) { gStarts = [NSMutableDictionary new]; gPrev = [NSMutableDictionary new]; }
+    UIWindow *win = view.window;
+    if (win && (win == menuWin || win == overWin)) return pt;
 
-    if (self.phase == UITouchPhaseBegan) {
-        gTouchSeen = YES;
-        gStarts[key] = @(self.timestamp);
-        gPrev[key] = [NSValue valueWithCGPoint:pt];
-        return pt;
-    }
-    if (self.phase == UITouchPhaseEnded || self.phase == UITouchPhaseCancelled) {
-        [gStarts removeObjectForKey:key];
-        [gPrev removeObjectForKey:key];
-        return pt;
-    }
+    @try {
+        NSValue *key = [NSValue valueWithNonretainedObject:self];
+        if (!gStarts) { gStarts = [NSMutableDictionary new]; gPrev = [NSMutableDictionary new]; }
 
-    NSValue *pv = gPrev[key];
-    CGPoint prev = pv ? pv.CGPointValue : pt;
-    CGFloat dx = pt.x - prev.x, dy = pt.y - prev.y;
-    CGPoint ch = CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds));
-
-    CGFloat radius = gTake ? 120 : (gSend ? 220 : 180);
-    CGFloat strength = gTake ? 0.85 : (gSend ? 0.95 : vnclamp(gSmooth, 0.08, 1));
-
-    if (hypot(dx, dy) > 0.05) {
-        VNTarget *t = nearest(ch, radius);
-        if (t) {
-            CGPoint head = CGPointMake(CGRectGetMidX(t.box), CGRectGetMinY(t.box) + t.box.size.height * 0.16);
-            dx += (ch.x - head.x) * strength;
-            dy += (ch.y - head.y) * strength;
+        if (self.phase == UITouchPhaseBegan) {
+            gTouchSeen = YES;
+            gStarts[key] = @(self.timestamp);
+            gPrev[key] = [NSValue valueWithCGPoint:pt];
+            return pt;
         }
+        if (self.phase == UITouchPhaseEnded || self.phase == UITouchPhaseCancelled) {
+            [gStarts removeObjectForKey:key];
+            [gPrev removeObjectForKey:key];
+            return pt;
+        }
+
+        NSArray *snap = VNVision.shared.snap;
+        if (snap.count == 0) return pt;
+
+        NSValue *pv = gPrev[key];
+        CGPoint prev = pv ? pv.CGPointValue : pt;
+        CGFloat dx = pt.x - prev.x, dy = pt.y - prev.y;
+        CGPoint ch = CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds));
+
+        CGFloat radius = gTake ? 120 : (gSend ? 220 : 180);
+        CGFloat strength = gTake ? 0.85 : (gSend ? 0.95 : vnclamp(gSmooth, 0.08, 1));
+
+        if (hypot(dx, dy) > 0.05) {
+            VNTarget *t = nearest(ch, radius);
+            if (t) {
+                CGPoint head = CGPointMake(CGRectGetMidX(t.box), CGRectGetMinY(t.box) + t.box.size.height * 0.16);
+                dx += (ch.x - head.x) * strength;
+                dy += (ch.y - head.y) * strength;
+            }
+        }
+        pt = CGPointMake(prev.x + dx, prev.y + dy);
+        gPrev[key] = [NSValue valueWithCGPoint:pt];
+    } @catch (NSException *e) {
     }
-    pt = CGPointMake(prev.x + dx, prev.y + dy);
-    gPrev[key] = [NSValue valueWithCGPoint:pt];
     return pt;
 }
 %end
@@ -565,26 +604,39 @@ static void build(UIWindowScene *sc) {
     stLbl.numberOfLines = 2;
     stLbl.font = [UIFont monospacedSystemFontOfSize:8 weight:UIFontWeightRegular];
     stLbl.textColor = UIColor.lightGrayColor;
-    stLbl.text = @"VISION STARTING...";
+    stLbl.text = @"IDLE - TODO APAGADO";
     [panel addSubview:stLbl];
 
     select_tab(0);
 }
 
+static void try_build(int attempt) {
+    if (menuWin) return;
+    UIWindowScene *sc = nil;
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if (![s isKindOfClass:UIWindowScene.class]) continue;
+            if (s.activationState != UISceneActivationStateForegroundActive) continue;
+            sc = (UIWindowScene *)s;
+            break;
+        }
+    }
+    if (sc) {
+        build(sc);
+        [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t){ tick(); }];
+        return;
+    }
+    if (attempt < 10) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            try_build(attempt + 1);
+        });
+    }
+}
+
 __attribute__((constructor)) static void vn_init(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 14 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         NSString *bid = NSBundle.mainBundle.bundleIdentifier;
         if (![bid isEqualToString:@"com.dts.freefireth"] && ![bid isEqualToString:@"com.dts.freefiremax"]) return;
-
-        UIWindowScene *sc = nil;
-        if (@available(iOS 13.0, *)) {
-            for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
-                if ([s isKindOfClass:UIWindowScene.class]) { sc = (UIWindowScene *)s; break; }
-        }
-        if (!sc) return;
-
-        build(sc);
-        [VNVision.shared start];
-        [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t){ tick(); }];
+        try_build(0);
     });
 }
