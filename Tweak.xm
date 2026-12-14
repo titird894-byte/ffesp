@@ -20,6 +20,7 @@
 #pragma clang diagnostic ignored "-Wunused-function"
 #pragma clang diagnostic ignored "-Wunused-variable"
 #pragma clang diagnostic ignored "-Wunused-but-set-variable"
+#pragma clang diagnostic ignored "-Wunused-parameter"
 
 #ifndef S_ATTR_AUTHENTICATED
 #define S_ATTR_AUTHENTICATED 0x80000000
@@ -61,7 +62,6 @@ static const struct mach_header *h_header(uint32_t i) {
     return o_header(i);
 }
 
-// Página realmente escribible o no se toca
 static BOOL make_writable(void *addr, size_t len) {
     vm_address_t start = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
     vm_address_t end = ((vm_address_t)addr + len + vm_page_size - 1) & ~((vm_address_t)vm_page_size - 1);
@@ -71,7 +71,6 @@ static BOOL make_writable(void *addr, size_t len) {
                       VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS;
 }
 
-// arm64e: el slot es autenticado y hay que firmarlo, si no el próximo brra revienta
 static inline void *slot_encode(void *fn, BOOL auth) {
 #if HAS_PTRAUTH
     if (auth) {
@@ -137,7 +136,7 @@ static int rebind_all(void) {
                         if (symi == INDIRECT_SYMBOL_LOCAL || symi == INDIRECT_SYMBOL_ABS) continue;
                         const char *nm = strs + nl[symi].n_un.n_strx;
                         if (strcmp(nm, items[q].sym)) continue;
-                        if (!make_writable(&ptrs[p], sizeof(void *))) continue;
+                        if (!make_writable((void *)&ptrs[p], sizeof(void *))) continue;
                         ptrs[p] = slot_encode(items[q].repl, auth);
                         hit = YES;
                     }
@@ -236,18 +235,18 @@ static BOOL install_bypass(void) {
     CFTimeInterval now = CACurrentMediaTime();
     dispatch_async(dispatch_get_main_queue(), ^{
         @synchronized (self) {
-            for (VNTarget *n in fresh) {
+            for (VNTarget *freshT in fresh) {
                 VNTarget *best = nil; CGFloat bd = CGFLOAT_MAX;
-                CGPoint c = CGPointMake(CGRectGetMidX(n.box), CGRectGetMidY(n.box));
-                for (VNTarget *o in self.targets) {
-                    CGPoint oc = CGPointMake(CGRectGetMidX(o.box), CGRectGetMidY(o.box));
+                CGPoint c = CGPointMake(CGRectGetMidX(freshT.box), CGRectGetMidY(freshT.box));
+                for (VNTarget *old in self.targets) {
+                    CGPoint oc = CGPointMake(CGRectGetMidX(old.box), CGRectGetMidY(old.box));
                     CGFloat d = hypot(c.x - oc.x, c.y - oc.y);
-                    if (d < bd && d < MAX(o.box.size.width, 70)) { best = o; bd = d; }
+                    if (d < bd && d < MAX(old.box.size.width, 70)) { best = old; bd = d; }
                 }
-                if (best) { best.box = n.box; best.seen = now; best.live = YES; }
-                else { n.seen = now; [self.targets addObject:n]; }
+                if (best) { best.box = freshT.box; best.seen = now; best.live = YES; }
+                else { freshT.seen = now; [self.targets addObject:freshT]; }
             }
-            NSIndexSet *dead = [self.targets indexesOfObjectsPassingTest:^BOOL(VNTarget *t, NSUInteger i, BOOL *st) {
+            NSIndexSet *dead = [self.targets indexesOfObjectsPassingTest:^BOOL(VNTarget *t, NSUInteger i, __unused BOOL *stop) {
                 return now - t.seen > 2.5;
             }];
             [self.targets removeObjectsAtIndexes:dead];
@@ -261,15 +260,15 @@ static BOOL install_bypass(void) {
 
     NSMutableData *buf = [NSMutableData dataWithLength:w * h * 4];
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(buf.mutableBytes, w, h, 8, w * 4, cs,
+    CGContextRef ctx = CGBitmapContextCreate((void *)buf.mutableBytes, w, h, 8, w * 4, cs,
         kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(cs);
     if (!ctx) { dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; }); return; }
     CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
     CGContextRelease(ctx);
 
-    const uint8_t *px = buf.bytes;
-    uint8_t *mask = calloc(w * h, 1);
+    const uint8_t *px = (const uint8_t *)buf.bytes;
+    uint8_t *mask = (uint8_t *)calloc(w * h, 1);
     if (!mask) { dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; }); return; }
 
     for (size_t y = (size_t)(h * 0.10); y < (size_t)(h * 0.78); y += 2) {
@@ -281,7 +280,7 @@ static BOOL install_bypass(void) {
     }
 
     NSMutableArray<VNTarget *> *found = [NSMutableArray new];
-    int *stack = malloc(w * h * sizeof(int));
+    int *stack = (int *)malloc(w * h * sizeof(int));
     for (size_t y = 0; y < h && stack; y += 2) {
         for (size_t x = 0; x < w; x += 2) {
             size_t seed = y * w + x;
@@ -304,7 +303,7 @@ static BOOL install_bypass(void) {
                     }
                 }
             }
-            CGFloat bw = maxX - minX + 2, bh = maxY - minY + 2;
+            CGFloat bw = (CGFloat)(maxX - minX + 2), bh = (CGFloat)(maxY - minY + 2);
             if (cnt >= 3 && bw >= 2 && bh >= 2 && bw < w * 0.20 && bh < h * 0.13 && bw / bh > 0.25) {
                 CGFloat fw = MAX(bw * 1.8, 15), fh = MAX(bh * 7.0, 38);
                 VNTarget *t = [VNTarget new];
@@ -323,6 +322,16 @@ static BOOL install_bypass(void) {
         self.frames++;
     });
     [self publish:found];
+}
+
+- (UIView *)gameView {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        if (w.windowLevel != UIWindowLevelNormal) continue;
+        if (w.bounds.size.width < 300) continue;
+        return w.rootViewController.view;
+    }
+    return nil;
 }
 
 - (void)capture:(UIView *)src {
@@ -344,16 +353,6 @@ static BOOL install_bypass(void) {
         [self process:copy];
         CGImageRelease(copy);
     });
-}
-
-- (UIView *)gameView {
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w.hidden || w.alpha < 0.01) continue;
-        if (w.windowLevel != UIWindowLevelNormal) continue;
-        if (w.bounds.size.width < 300) continue;
-        return w.rootViewController.view;
-    }
-    return nil;
 }
 
 - (void)start {
@@ -400,12 +399,15 @@ static BOOL install_bypass(void) {
         [col setStroke];
         UIBezierPath *b = [UIBezierPath bezierPathWithRect:t.box];
         b.lineWidth = t.live ? 1.7 : 1.0;
-        if (!t.live) [b setLineDash:(CGFloat[]){4, 4} count:2 phase:0];
+        if (!t.live) {
+            CGFloat dash[2] = {4, 4};
+            [b setLineDash:dash count:2 phase:0];
+        }
         [b stroke];
         CGPoint head = CGPointMake(CGRectGetMidX(t.box), CGRectGetMinY(t.box));
         [[col colorWithAlphaComponent:0.5] setStroke];
         UIBezierPath *ln = [UIBezierPath bezierPath];
-        [ln moveToPoint:ch]; [ln addLineToPoint:head]; ln.lineWidth = 0.7; [ln stroke];
+        [ln moveToPoint:ch]; [ln addToPoint:head]; ln.lineWidth = 0.7; [ln stroke];
     }
 }
 @end
@@ -418,8 +420,8 @@ static BOOL gAim = NO, gSend = NO, gTake = NO, gBox = NO, gRapid = NO;
 static CGFloat gSmooth = 0.35;
 static BOOL gTouchSeen = NO;
 
-static BOOL okAim = NO;      // visión operativa
-static BOOL okFire = NO;     // visión + touch probado
+static BOOL okAim = NO;
+static BOOL okFire = NO;
 static BOOL okBypass = NO;
 
 static UIWindow *menuWin, *overWin;
@@ -522,7 +524,7 @@ static void tick(void) {
 
     if (overlay) {
         overlay.showCross = gBox;
-        overlay.hidden = !gBox;
+        overWin.hidden = !gBox;
         [overlay setNeedsDisplay];
     }
 }
