@@ -2,189 +2,12 @@
 #import <QuartzCore/QuartzCore.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <substrate.h>
-#import <mach/mach.h>
-#import <mach-o/dyld.h>
-#import <mach-o/loader.h>
-#import <mach-o/nlist.h>
-#import <dlfcn.h>
-#import <string.h>
 #include <math.h>
-
-#if __has_include(<ptrauth.h>)
-#import <ptrauth.h>
-#define HAS_PTRAUTH 1
-#else
-#define HAS_PTRAUTH 0
-#endif
 
 #pragma clang diagnostic ignored "-Wunused-function"
 #pragma clang diagnostic ignored "-Wunused-variable"
 #pragma clang diagnostic ignored "-Wunused-but-set-variable"
 #pragma clang diagnostic ignored "-Wunused-parameter"
-
-#ifndef S_ATTR_AUTHENTICATED
-#define S_ATTR_AUTHENTICATED 0x80000000
-#endif
-
-// =====================================================================
-// ============================ BYPASS =================================
-// Superficie mínima: SOLO los tres símbolos de dyld. Nada de libsystem.
-// Cada slot se escribe con la firma PAC correcta o no se escribe.
-// =====================================================================
-
-static BOOL gBypass = NO;
-static uint32_t gSelfIdx = UINT32_MAX;
-static int gPatched = 0;
-
-static uint32_t (*o_count)(void);
-static const char *(*o_name)(uint32_t);
-static const struct mach_header *(*o_header)(uint32_t);
-
-static uint32_t h_count(void) {
-    uint32_t n = o_count();
-    if (gBypass && gSelfIdx != UINT32_MAX && n > gSelfIdx) n--;
-    return n;
-}
-static const char *h_name(uint32_t i) {
-    uint32_t n = o_count();
-    if (gBypass && gSelfIdx != UINT32_MAX) {
-        if (i >= gSelfIdx) i++;
-        if (i >= n) return NULL;
-    }
-    return o_name(i);
-}
-static const struct mach_header *h_header(uint32_t i) {
-    uint32_t n = o_count();
-    if (gBypass && gSelfIdx != UINT32_MAX) {
-        if (i >= gSelfIdx) i++;
-        if (i >= n) return NULL;
-    }
-    return o_header(i);
-}
-
-static BOOL make_writable(void *addr, size_t len) {
-    vm_address_t start = (vm_address_t)addr & ~((vm_address_t)vm_page_size - 1);
-    vm_address_t end = ((vm_address_t)addr + len + vm_page_size - 1) & ~((vm_address_t)vm_page_size - 1);
-    if (vm_protect(mach_task_self(), start, end - start, false,
-                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) return YES;
-    return vm_protect(mach_task_self(), start, end - start, false,
-                      VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS;
-}
-
-static inline void *slot_encode(void *fn, BOOL auth) {
-#if HAS_PTRAUTH
-    if (auth) {
-#if __has_feature(ptrauth_calls)
-        return ptrauth_sign_unauthenticated(fn, ptrauth_key_asia, 0);
-#endif
-    }
-#endif
-    return fn;
-}
-
-struct vn_rebind { const char *sym; void *repl; };
-
-static int rebind_all(void) {
-    struct vn_rebind items[] = {
-        {"_dyld_image_count",      (void *)h_count},
-        {"_dyld_get_image_name",   (void *)h_name},
-        {"_dyld_get_image_header", (void *)h_header},
-    };
-    int n = (int)(sizeof(items) / sizeof(items[0]));
-    int done = 0;
-
-    for (int q = 0; q < n; q++) {
-        BOOL hit = NO;
-        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-            const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
-            if (!mh || mh->magic != MH_MAGIC_64) continue;
-
-            const struct symtab_command *st = NULL;
-            const struct dysymtab_command *dt = NULL;
-            const struct load_command *lc = (const struct load_command *)(mh + 1);
-            for (uint32_t c = 0; c < mh->ncmds; c++) {
-                if (lc->cmd == LC_SYMTAB) st = (const struct symtab_command *)lc;
-                else if (lc->cmd == LC_DYSYMTAB) dt = (const struct dysymtab_command *)lc;
-                lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
-            }
-            if (!st || !dt) continue;
-
-            char *strs = (char *)mh + st->stroff;
-            struct nlist_64 *nl = (struct nlist_64 *)((char *)mh + st->symoff);
-            uint32_t *ind = (uint32_t *)((char *)mh + dt->indirectsymoff);
-
-            lc = (const struct load_command *)(mh + 1);
-            for (uint32_t c = 0; c < mh->ncmds; c++) {
-                if (lc->cmd != LC_SEGMENT_64) {
-                    lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
-                    continue;
-                }
-                const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
-                const struct section_64 *s = (const struct section_64 *)(sg + 1);
-                for (uint32_t k = 0; k < sg->nsects; k++, s++) {
-                    BOOL lazy = (s->flags & S_LAZY_SYMBOL_POINTERS) != 0;
-                    BOOL nonlazy = (s->flags & S_NON_LAZY_SYMBOL_POINTERS) != 0;
-                    if (!lazy && !nonlazy) continue;
-                    BOOL auth = (s->flags & S_ATTR_AUTHENTICATED) != 0;
-
-                    void **ptrs = (void **)((char *)mh + s->offset);
-                    uint32_t cnt = (uint32_t)(s->size / sizeof(void *));
-                    for (uint32_t p = 0; p < cnt; p++) {
-                        uint32_t idx = s->reserved1 + p;
-                        if (idx >= dt->nindirectsyms) continue;
-                        uint32_t symi = ind[idx];
-                        if (symi == INDIRECT_SYMBOL_LOCAL || symi == INDIRECT_SYMBOL_ABS) continue;
-                        const char *nm = strs + nl[symi].n_un.n_strx;
-                        if (strcmp(nm, items[q].sym)) continue;
-                        if (!make_writable((void *)&ptrs[p], sizeof(void *))) continue;
-                        ptrs[p] = slot_encode(items[q].repl, auth);
-                        hit = YES;
-                    }
-                }
-                lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
-            }
-        }
-        if (hit) done++;
-    }
-    return done;
-}
-
-static BOOL bypass_check(void) {
-    if (!gBypass || gSelfIdx == UINT32_MAX || gPatched < 3) return NO;
-    if (!o_count || !o_name) return NO;
-    uint32_t raw = o_count();
-    if (h_count() != raw - 1) return NO;
-    const char *self = o_name(gSelfIdx);
-    if (self) {
-        for (uint32_t i = 0; i < h_count(); i++) {
-            const char *nm = h_name(i);
-            if (nm && !strcmp(nm, self)) return NO;
-        }
-    }
-    return YES;
-}
-
-static BOOL install_bypass(void) {
-    o_count  = (uint32_t (*)(void))dlsym(RTLD_NEXT, "_dyld_image_count");
-    o_name   = (const char *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_name");
-    o_header = (const struct mach_header *(*)(uint32_t))dlsym(RTLD_NEXT, "_dyld_get_image_header");
-    if (!o_count || !o_name || !o_header) return NO;
-
-    Dl_info di;
-    if (!dladdr((void *)&install_bypass, &di) || !di.dli_fname) return NO;
-    const char *base = strrchr(di.dli_fname, '/');
-    base = base ? base + 1 : di.dli_fname;
-
-    for (uint32_t i = 0; i < o_count(); i++) {
-        const char *nm = o_name(i);
-        if (nm && strstr(nm, base)) { gSelfIdx = i; break; }
-    }
-    if (gSelfIdx == UINT32_MAX) return NO;
-
-    gPatched = rebind_all();
-    gBypass = (gPatched == 3);
-    return gBypass;
-}
 
 // =====================================================================
 // ============================= VISIÓN ================================
@@ -422,7 +245,6 @@ static BOOL gTouchSeen = NO;
 
 static BOOL okAim = NO;
 static BOOL okFire = NO;
-static BOOL okBypass = NO;
 
 static UIWindow *menuWin, *overWin;
 static UIView *panel;
@@ -431,7 +253,7 @@ static UILabel *stLbl, *infoLbl, *smoothLbl;
 static UIView *page[3];
 static UIButton *tabBtn[3];
 static NSTimeInterval flashUntil = 0;
-static int gTab = 0, gTick = 0, gBpState = 0;
+static int gTab = 0, gTick = 0;
 
 static void flash(NSString *s, BOOL good) {
     if (!stLbl) return;
@@ -483,25 +305,22 @@ static void collapse(BOOL c) {
 }
 
 static NSString *info_text(void) {
-    NSString *bp = gBpState == 1 ? @"ACTIVE (SAFE)" : (gBpState == 2 ? @"FAILED TO INJECT" : @"OFF (BAN RISK)");
     return [NSString stringWithFormat:
-            @"BYPASS: %@\n"
-            @"DYLD HOOKS: %d/3\n"
-            @"\n"
             @"VISION: %@\n"
             @"FRAMES: %lu\n"
             @"TARGETS: %lu\n"
             @"TOUCH HOOK: %@\n"
             @"\n"
             @"AIM: %@\n"
-            @"FIRE: %@",
-            bp, gPatched,
+            @"FIRE: %@\n"
+            @"SMOOTH: %.2f",
             okAim ? @"OK" : @"FAIL",
             (unsigned long)VNVision.shared.frames,
             (unsigned long)VNVision.shared.snap.count,
             gTouchSeen ? @"OK" : @"IDLE",
             okAim ? @"OK" : @"FAIL",
-            okFire ? @"OK" : @"WAIT"];
+            okFire ? @"OK" : @"WAIT",
+            gSmooth];
 }
 
 static void tick(void) {
@@ -510,13 +329,12 @@ static void tick(void) {
         VNVision *v = VNVision.shared;
         okAim = v.frameOK && v.frames > 0;
         okFire = okAim && gTouchSeen;
-        gBpState = !gBypass ? 0 : (bypass_check() ? 1 : 2);
-        okBypass = (gBpState == 1);
     }
     if (CACurrentMediaTime() > flashUntil && stLbl) {
         stLbl.textColor = UIColor.lightGrayColor;
-        stLbl.text = gBpState == 1 ? @"BYPASS ACTIVE - SAFE"
-                   : (gBpState == 2 ? @"BYPASS FAILED TO INJECT" : @"BYPASS OFF - BAN RISK");
+        stLbl.text = okAim
+            ? [NSString stringWithFormat:@"VISION OK - %lu TARGETS", (unsigned long)VNVision.shared.snap.count]
+            : @"VISION STARTING...";
     }
     if (infoLbl && gTab == 2 && (gTick % 10) == 0) infoLbl.text = info_text();
     if (smoothLbl && (gTick % 10) == 0)
@@ -685,7 +503,7 @@ static void build(UIWindowScene *sc) {
     gDrag = [VNDrag new];
     [head addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:gDrag action:@selector(pan:)]];
 
-    NSArray *tabs = @[@"AIMBOT", @"AIMKILL", @"SYSTEM"];
+    NSArray *tabs = @[@"AIMBOT", @"AIMKILL", @"INFO"];
     for (int i = 0; i < 3; i++) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         b.frame = CGRectMake(8 + i * 90, 36, 84, 26);
@@ -737,42 +555,17 @@ static void build(UIWindowScene *sc) {
 
     page[2] = [[UIView alloc] initWithFrame:cf];
     [panel addSubview:page[2]];
-    infoLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 264, 150)];
+    infoLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 264, 200)];
     infoLbl.numberOfLines = 0;
     infoLbl.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
     infoLbl.textColor = UIColor.whiteColor;
     [page[2] addSubview:infoLbl];
-    UIButton *bp = [UIButton buttonWithType:UIButtonTypeSystem];
-    bp.frame = CGRectMake(0, 158, 264, 30);
-    [bp setTitle:@"INJECT BYPASS" forState:UIControlStateNormal];
-    bp.titleLabel.font = [UIFont boldSystemFontOfSize:11];
-    bp.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
-    bp.layer.cornerRadius = 6;
-    [bp setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [bp addAction:[UIAction actionWithHandler:^(UIAction *a) {
-        if (gBypass) {
-            gBypass = NO; gBpState = 0; okBypass = NO;
-            bp.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
-            flash(@"BYPASS: OFF - BAN RISK", NO);
-            return;
-        }
-        if (!install_bypass() || !bypass_check()) {
-            gBypass = NO; gBpState = 2; okBypass = NO;
-            bp.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
-            flash(@"BYPASS: FAILED TO INJECT", NO);
-            return;
-        }
-        gBpState = 1; okBypass = YES;
-        bp.backgroundColor = UIColor.greenColor;
-        flash(@"BYPASS: ACTIVE - SAFE", YES);
-    }] forControlEvents:UIControlEventTouchUpInside];
-    [page[2] addSubview:bp];
 
     stLbl = [[UILabel alloc] initWithFrame:CGRectMake(8, 292, 264, 30)];
     stLbl.numberOfLines = 2;
     stLbl.font = [UIFont monospacedSystemFontOfSize:8 weight:UIFontWeightRegular];
     stLbl.textColor = UIColor.lightGrayColor;
-    stLbl.text = @"BYPASS OFF - BAN RISK";
+    stLbl.text = @"VISION STARTING...";
     [panel addSubview:stLbl];
 
     select_tab(0);
