@@ -15,6 +15,10 @@
 #import <string.h>
 #include <math.h>
 
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-but-set-variable"
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -268,6 +272,15 @@ static inline int    rd_i(uint64_t a) { int v = 0;   rmem(a, &v, 4); return v; }
 static inline void  *rd_p(uint64_t a) { void *v = NULL; rmem(a, &v, 8); return v; }
 static inline size_t rd_z(uint64_t a) { size_t v = 0; rmem(a, &v, 8); return v; }
 
+// prueba real de escritura sobre nuestra propia memoria
+static int gProbe = 0x5A5A;
+static BOOL write_ok(void) {
+    int v = 0;
+    if (!wmem((uint64_t)(uintptr_t)&gProbe, &gProbe, sizeof(int))) return NO;
+    if (!rmem((uint64_t)(uintptr_t)&gProbe, &v, sizeof(int))) return NO;
+    return v == 0x5A5A;
+}
+
 // =====================================================================
 // ============================ IL2CPP =================================
 // =====================================================================
@@ -486,8 +499,12 @@ static UIView *pageView[3];
 static UIButton *tabBtn[3];
 static NSTimeInterval flashUntil = 0;
 static int gTab = 0;
+static int gBpState = 0;      // 0 off, 1 ok, 2 fail
+static int gWrState = 0;      // 0 sin probar, 1 ok, 2 fail
+static float gFovShown = -1.f;
 
 static void flash(NSString *s, BOOL good) {
+    if (!stLbl) return;
     stLbl.text = s;
     stLbl.textColor = good ? UIColor.greenColor : UIColor.redColor;
     flashUntil = CACurrentMediaTime() + 2.5;
@@ -538,7 +555,9 @@ static void collapse(BOOL c) {
 }
 
 static NSString *info_text(void) {
-    NSString *bp = !gBypass ? @"OFF  (BAN RISK)" : (bypass_check() ? @"ACTIVE  (SAFE)" : @"FAILED TO INJECT");
+    NSString *bp = gBpState == 1 ? @"ACTIVE  (SAFE)"
+                 : (gBpState == 2 ? @"FAILED TO INJECT" : @"OFF  (BAN RISK)");
+    NSString *wr = gWrState == 1 ? @"OK" : (gWrState == 2 ? @"DENIED" : @"-");
     void *lp = rdy ? local() : NULL;
     void *e[64];
     int n = lp ? enemies(lp, e, 64) : 0;
@@ -551,6 +570,9 @@ static NSString *info_text(void) {
             @"CORE: %@\n"
             @"AIM API: %@\n"
             @"FIRE API: %@\n"
+            @"MGR CLASS: %@\n"
+            @"CAMERA: %@\n"
+            @"WRITE: %@\n"
             @"\n"
             @"LOCAL PLAYER: %@\n"
             @"ENEMIES: %d\n"
@@ -562,19 +584,32 @@ static NSString *info_text(void) {
             okCore ? @"OK" : @"FAIL",
             okAim ? @"OK" : @"FAIL",
             okFire ? @"OK" : @"FAIL",
+            kMgr ? @"OK" : @"FAIL",
+            f_mainCam ? @"OK" : @"FAIL",
+            wr,
             lp ? @"FOUND" : @"NONE",
             n, gFov];
 }
 
 static void tick(void) {
     gTick++;
+
+    if ((gTick % 30) == 0) {
+        gBpState = !gBypass ? 0 : (bypass_check() ? 1 : 2);
+        if (gBypass && gWrState == 0) gWrState = write_ok() ? 1 : 2;
+        if (!gBypass) gWrState = 0;
+    }
+
     if (CACurrentMediaTime() > flashUntil && stLbl) {
         stLbl.textColor = UIColor.lightGrayColor;
-        stLbl.text = !gBypass ? @"BYPASS OFF - BAN RISK"
-                   : (bypass_check() ? @"BYPASS ACTIVE - SAFE" : @"BYPASS FAILED TO INJECT");
+        stLbl.text = gBpState == 1 ? @"BYPASS ACTIVE - SAFE"
+                   : (gBpState == 2 ? @"BYPASS FAILED TO INJECT" : @"BYPASS OFF - BAN RISK");
     }
-    if (infoLbl && gTab == 2) infoLbl.text = info_text();
-    if (fovLbl) fovLbl.text = [NSString stringWithFormat:@"FOV: %.0f", gFov];
+    if (infoLbl && gTab == 2 && (gTick % 10) == 0) infoLbl.text = info_text();
+    if (fovLbl && gFov != gFovShown) {
+        gFovShown = gFov;
+        fovLbl.text = [NSString stringWithFormat:@"FOV: %.0f", gFov];
+    }
 
     if (!rdy) return;
 
@@ -641,7 +676,7 @@ static void build_ui(UIWindowScene *sc) {
     }] forControlEvents:UIControlEventTouchUpInside];
     [head addSubview:min];
 
-    gDrag = [VeniceDrag new];
+    if (!gDrag) gDrag = [VeniceDrag new];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:gDrag action:@selector(pan:)];
     [head addGestureRecognizer:pan];
 
@@ -692,10 +727,11 @@ static void build_ui(UIWindowScene *sc) {
     }] forControlEvents:UIControlEventTouchUpInside];
     [pageView[0] addSubview:fu];
 
-    for (UIButton *b in pageView[0].subviews) {
-        if (![b isKindOfClass:UIButton.class]) continue;
+    for (UIView *v in pageView[0].subviews) {
+        if (![v isKindOfClass:UIButton.class]) continue;
+        UIButton *b = (UIButton *)v;
         b.titleLabel.font = [UIFont boldSystemFontOfSize:10];
-        b.backgroundColor = b.backgroundColor ?: [UIColor colorWithWhite:0.17 alpha:1];
+        if (!b.backgroundColor) b.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
         b.layer.cornerRadius = 6;
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     }
@@ -732,14 +768,14 @@ static void build_ui(UIWindowScene *sc) {
     pageView[2] = [[UIView alloc] initWithFrame:cf];
     [panel addSubview:pageView[2]];
 
-    infoLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 264, 150)];
+    infoLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 264, 156)];
     infoLbl.numberOfLines = 0;
     infoLbl.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
     infoLbl.textColor = UIColor.whiteColor;
     [pageView[2] addSubview:infoLbl];
 
     UIButton *bp = [UIButton buttonWithType:UIButtonTypeSystem];
-    bp.frame = CGRectMake(0, 158, 264, 30);
+    bp.frame = CGRectMake(0, 160, 264, 30);
     [bp setTitle:@"ENABLE BYPASS" forState:UIControlStateNormal];
     bp.titleLabel.font = [UIFont boldSystemFontOfSize:11];
     bp.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
@@ -749,16 +785,22 @@ static void build_ui(UIWindowScene *sc) {
         if (gBypass) {
             gBypass = NO;
             gDylibHidden = NO;
+            gBpState = 0;
+            gWrState = 0;
             bp.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
             flash(@"BYPASS: OFF - BAN RISK", NO);
             return;
         }
         if (!install_bypass() || !bypass_check()) {
             gBypass = NO;
+            gDylibHidden = NO;
+            gBpState = 2;
             bp.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
             flash(@"BYPASS: FAILED TO INJECT", NO);
             return;
         }
+        gBpState = 1;
+        gWrState = write_ok() ? 1 : 2;
         bp.backgroundColor = UIColor.greenColor;
         flash(@"BYPASS: ACTIVE - SAFE", YES);
     }] forControlEvents:UIControlEventTouchUpInside];
