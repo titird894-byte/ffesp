@@ -1,1 +1,1 @@
-{ Filter = { Bundles = ( "com.garena.game.kgid" ); }; }
+{ Filter = { Bundles = ( "com.dts.freefireth", "com.dts.freefiremax" ); }; }
