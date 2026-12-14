@@ -30,9 +30,6 @@ typedef struct { float x, y, z; } V3;
 // =====================================================================
 // ============================ BYPASS =================================
 // =====================================================================
-// Estrategia: solo se hookean símbolos de libdyld/libsystem. El código
-// del juego (IL2CPP) queda intacto -> el anti-cheat no ve parches.
-// =====================================================================
 
 static BOOL gBypass = NO;
 static BOOL gDylibHidden = NO;
@@ -141,11 +138,12 @@ static void do_rebind(struct rbd *r, int n) {
 
         const struct symtab_command *st = NULL;
         const struct dysymtab_command *dt = NULL;
-        const struct load_command *lc = (const void *)(mh + 1);
+        const struct load_command *lc = (const struct load_command *)(mh + 1);
+
         for (uint32_t c = 0; c < mh->ncmds; c++) {
-            if (lc->cmd == LC_SYMTAB) st = (const void *)lc;
-            else if (lc->cmd == LC_DYSYMTAB) dt = (const void *)lc;
-            lc = (const void *)((const char *)lc + lc->cmdsize);
+            if (lc->cmd == LC_SYMTAB) st = (const struct symtab_command *)lc;
+            else if (lc->cmd == LC_DYSYMTAB) dt = (const struct dysymtab_command *)lc;
+            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
         }
         if (!st || !dt) continue;
 
@@ -153,32 +151,44 @@ static void do_rebind(struct rbd *r, int n) {
         struct nlist_64 *nl = (struct nlist_64 *)((char *)mh + st->symoff);
         uint32_t *ind = (uint32_t *)((char *)mh + dt->indirectsymoff);
 
-        lc = (const void *)(mh + 1);
+        lc = (const struct load_command *)(mh + 1);
         for (uint32_t c = 0; c < mh->ncmds; c++) {
-            if (lc->cmd != LC_SEGMENT_64) { lc = (const void *)((const char *)lc + lc->cmdsize); continue; }
-            const struct segment_command_64 *sg = (const void *)lc;
-            const struct section_64 *s = (const void *)(sg + 1);
+            if (lc->cmd != LC_SEGMENT_64) {
+                lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+                continue;
+            }
+
+            const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+            const struct section_64 *s = (const struct section_64 *)(sg + 1);
+
             for (uint32_t k = 0; k < sg->nsects; k++, s++) {
                 if (!(s->flags & (S_LAZY_SYMBOL_POINTERS | S_NON_LAZY_SYMBOL_POINTERS))) continue;
+
                 void **ptrs = (void **)((char *)mh + s->offset);
                 uint32_t cnt = (uint32_t)(s->size / sizeof(void *));
+
                 for (uint32_t p = 0; p < cnt; p++) {
                     uint32_t idx = s->reserved1 + p;
                     if (idx >= dt->nindirectsyms) continue;
+
                     uint32_t symi = ind[idx];
                     if (symi == INDIRECT_SYMBOL_LOCAL || symi == INDIRECT_SYMBOL_ABS) continue;
+
                     const char *nm = strs + nl[symi].n_un.n_strx;
+
                     for (int q = 0; q < n; q++) {
                         if (strcmp(nm, r[q].n)) continue;
+
                         vm_address_t pg = (vm_address_t)&ptrs[p] & ~((vm_address_t)vm_page_size - 1);
                         vm_protect(mach_task_self(), pg, (vm_size_t)vm_page_size * 2,
                                    false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+
                         if (*(r[q].o) == NULL) *(r[q].o) = ptrs[p];
                         ptrs[p] = r[q].r;
                     }
                 }
             }
-            lc = (const void *)((const char *)lc + lc->cmdsize);
+            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
         }
     }
 }
@@ -215,7 +225,6 @@ static BOOL install_bypass(void) {
     return YES;
 }
 
-// Verificación real de que el bypass quedó pegado
 static BOOL bypass_check(void) {
     if (!gBypass) return NO;
     if (!o_image_count || !o_image_name || !o_stat) return NO;
