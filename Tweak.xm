@@ -1,642 +1,338 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
-#import <AudioToolbox/AudioToolbox.h>
-#import <substrate.h>
+#import <mach/mach.h>
+#import <dlfcn.h>
 #include <math.h>
 
-#pragma clang diagnostic ignored "-Wunused-function"
-#pragma clang diagnostic ignored "-Wunused-variable"
-#pragma clang diagnostic ignored "-Wunused-but-set-variable"
-#pragma clang diagnostic ignored "-Wunused-parameter"
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
-// =====================================================================
-// ============================= VISIÓN ================================
-// =====================================================================
+typedef struct { float x, y, z; } V3;
 
-@interface VNTarget : NSObject
-@property (nonatomic, assign) CGRect box;
-@property (nonatomic, assign) CFTimeInterval seen;
-@property (nonatomic, assign) BOOL live;
-@end
-@implementation VNTarget
-@end
-
-@interface VNVision : NSObject
-@property (nonatomic, strong) NSMutableArray<VNTarget *> *targets;
-@property (nonatomic, strong) dispatch_queue_t queue;
-@property (nonatomic, strong) dispatch_source_t timer;
-@property (nonatomic, assign) BOOL busy;
-@property (nonatomic, assign) BOOL frameOK;
-@property (nonatomic, assign) BOOL anyPixel;
-@property (nonatomic, assign) NSUInteger frames;
-@property (nonatomic, assign) CFTimeInterval startedAt;
-@property (nonatomic, assign) CGSize outSize;
-+ (instancetype)shared;
-- (BOOL)running;
-- (void)start;
-- (void)stop;
-- (NSArray<VNTarget *> *)snap;
-@end
-
-@implementation VNVision
-+ (instancetype)shared {
-    static VNVision *s; static dispatch_once_t o;
-    dispatch_once(&o, ^{ s = [VNVision new]; });
-    return s;
+static inline BOOL ok_ptr(void *p) {
+    uintptr_t v = (uintptr_t)p;
+    return v > 0x100000000ULL && v < 0x400000000ULL;
 }
-- (instancetype)init {
-    self = [super init];
-    if (self) {
-        _targets = [NSMutableArray new];
-        _queue = dispatch_queue_create("vn.vision", DISPATCH_QUEUE_SERIAL);
-        _outSize = CGSizeMake(416, 234);
+static inline BOOL rmem(uint64_t a, void *b, size_t n) {
+    vm_size_t o = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n, (vm_address_t)b, &o) == KERN_SUCCESS && o == n;
+}
+static inline BOOL wmem(uint64_t a, const void *b, size_t n) {
+    return vm_write(mach_task_self(), (vm_address_t)a, (vm_offset_t)b, (mach_msg_type_number_t)n) == KERN_SUCCESS;
+}
+static inline float  rd_f(uint64_t a) { float v = 0;    rmem(a, &v, 4); return v; }
+static inline int    rd_i(uint64_t a) { int v = 0;      rmem(a, &v, 4); return v; }
+static inline void  *rd_p(uint64_t a) { void *v = NULL; rmem(a, &v, 8); return v; }
+static inline size_t rd_z(uint64_t a) { size_t v = 0;   rmem(a, &v, 8); return v; }
+
+typedef void** (*t_gasm)(void*, size_t*);
+typedef void*  (*t_gimg)(void*);
+typedef void*  (*t_gcls)(void*, const char*, const char*);
+typedef void*  (*t_gmfld)(void*, const char*);
+typedef size_t (*t_foff)(void*);
+typedef void*  (*t_gmeth)(void*, const char*, int);
+
+static t_gasm F1; static t_gimg F2; static t_gcls F3;
+static t_gmfld F4; static t_foff F5; static t_gmeth F6;
+
+static void *kPlayer, *kMgr, *kFacade, *kCam, *kCmp, *kTr;
+static size_t o_hp, o_team, o_avatar, o_local, o_pm;
+static void *(*f_getTransform)(void*);
+static V3 (*f_getPos)(void*);
+static V3 (*f_w2s)(void*, V3);
+static void *(*f_mainCam)(void);
+static void (*f_setAim)(void*, V3);
+static void *m_fire;
+static BOOL rdy = NO, gEsp = NO, gAim = NO, g360 = NO, busy = NO;
+static double lastFire = 0;
+static NSString *gStatus = @"...";
+static NSMutableDictionary *gViews;
+static UIWindow *espWin, *menuWin;
+static UILabel *stLbl;
+
+static const char *N_PLAYER[]  = {"Player", NULL};
+static const char *N_MGR[]     = {"PlayerManager", NULL};
+static const char *N_FACADE[]  = {"GameFacade", NULL};
+static const char *N_CAM[]     = {"Camera", NULL};
+static const char *N_CMP[]     = {"Component", NULL};
+static const char *N_TR[]      = {"Transform", NULL};
+static const char *N_HP[]      = {"m_Health", "Health", "health", NULL};
+static const char *N_TEAM[]    = {"m_Team", "Team", "team", NULL};
+static const char *N_AVATAR[]  = {"m_Avatar", "Avatar", "avatar", NULL};
+static const char *N_LOCAL[]   = {"LocalPlayer", "localPlayer", "m_LocalPlayer", NULL};
+static const char *N_PM[]      = {"PlayerManager", "m_PlayerManager", NULL};
+
+static void *find_class(const char **names) {
+    size_t n = 0;
+    void **a = F1(NULL, &n);
+    if (!a) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        void *img = F2(a[i]);
+        if (!img) continue;
+        for (int j = 0; names[j]; j++) {
+            void *k = F3(img, "", names[j]);
+            if (k) return k;
+        }
     }
-    return self;
+    return NULL;
 }
-- (BOOL)running { return self.timer != nil; }
-- (NSArray<VNTarget *> *)snap {
-    @synchronized (self) { return self.targets.copy; }
+static size_t foff(void *k, const char **names) {
+    if (!k) return 0;
+    for (int i = 0; names[i]; i++) {
+        void *f = F4(k, names[i]);
+        if (f) return F5(f);
+    }
+    return 0;
 }
-- (void)publish:(NSArray<VNTarget *> *)fresh {
-    CFTimeInterval now = CACurrentMediaTime();
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @synchronized (self) {
-            for (VNTarget *freshT in fresh) {
-                VNTarget *best = nil; CGFloat bd = CGFLOAT_MAX;
-                CGPoint c = CGPointMake(CGRectGetMidX(freshT.box), CGRectGetMidY(freshT.box));
-                for (VNTarget *old in self.targets) {
-                    CGPoint oc = CGPointMake(CGRectGetMidX(old.box), CGRectGetMidY(old.box));
-                    CGFloat d = hypot(c.x - oc.x, c.y - oc.y);
-                    if (d < bd && d < MAX(old.box.size.width, 70)) { best = old; bd = d; }
-                }
-                if (best) { best.box = freshT.box; best.seen = now; best.live = YES; }
-                else { freshT.seen = now; [self.targets addObject:freshT]; }
+static void *mptr(void *k, const char *n, int c) {
+    if (!k) return NULL;
+    void *m = F6(k, n, c);
+    return m ? *(void**)m : NULL;
+}
+
+static void resolve(void) {
+    F1 = (t_gasm)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+    F2 = (t_gimg)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+    F3 = (t_gcls)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+    F4 = (t_gmfld)dlsym(RTLD_DEFAULT, "il2cpp_class_get_field_from_name");
+    F5 = (t_foff)dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
+    F6 = (t_gmeth)dlsym(RTLD_DEFAULT, "il2cpp_class_get_method_from_name");
+    if (!F1 || !F3) return;
+
+    kPlayer = find_class(N_PLAYER);
+    kMgr    = find_class(N_MGR);
+    kFacade = find_class(N_FACADE);
+    kCam    = find_class(N_CAM);
+    kCmp    = find_class(N_CMP);
+    kTr     = find_class(N_TR);
+
+    o_hp     = foff(kPlayer, N_HP);
+    o_team   = foff(kPlayer, N_TEAM);
+    o_avatar = foff(kPlayer, N_AVATAR);
+    o_local  = foff(kFacade, N_LOCAL);
+    o_pm     = foff(kFacade, N_PM);
+
+    f_getTransform = (void*(*)(void*))mptr(kCmp, "get_transform", 0);
+    f_getPos       = (V3(*)(void*))mptr(kTr, "get_position", 0);
+    f_w2s          = (V3(*)(void*,V3))mptr(kCam, "WorldToScreenPoint", 1);
+    f_mainCam      = (void*(*)())mptr(kCam, "get_main", 0);
+    f_setAim       = (void(*)(void*,V3))mptr(kPlayer, "SetAimRotation", 1);
+    m_fire         = mptr(kPlayer, "StartFire", 0);
+    if (!m_fire) m_fire = mptr(kPlayer, "Fire", 0);
+
+    rdy = ok_ptr(kPlayer) && ok_ptr(kFacade) && o_local && ok_ptr(f_getTransform)
+          && ok_ptr(f_getPos) && ok_ptr(f_setAim) && ok_ptr(f_mainCam);
+    gStatus = [NSString stringWithFormat:@"P:%d C:%d HP:%d T:%d L:%d A:%d F:%d",
+               ok_ptr(kPlayer), ok_ptr(kCam), (int)o_hp, (int)o_team, (int)o_local,
+               ok_ptr(f_setAim), ok_ptr(m_fire)];
+}
+
+static void *av(void *p) {
+    if (!o_avatar) return p;
+    void *a = rd_p((uint64_t)p + o_avatar);
+    return ok_ptr(a) ? a : p;
+}
+static BOOL pos_of(void *p, V3 *out) {
+    if (!ok_ptr(p)) return NO;
+    void *a = av(p);
+    if (!ok_ptr(a) || !ok_ptr(f_getTransform) || !ok_ptr(f_getPos)) return NO;
+    void *t = f_getTransform(a);
+    if (!ok_ptr(t) && a != p) t = f_getTransform(p);
+    if (!ok_ptr(t)) return NO;
+    V3 v = f_getPos(t);
+    if (v.x == 0 && v.y == 0 && v.z == 0) return NO;
+    *out = v;
+    return YES;
+}
+static float hp_of(void *p) {
+    if (!o_hp) return 100;
+    float h = rd_f((uint64_t)av(p) + o_hp);
+    return (h > 0 && h <= 100) ? h : 0;
+}
+static void *local(void) {
+    if (!ok_ptr(kFacade) || !o_local) return NULL;
+    void *lp = rd_p((uint64_t)kFacade + o_local);
+    return ok_ptr(lp) ? lp : NULL;
+}
+
+static int enemies(void *lp, void **out, int max) {
+    if (!lp || !o_pm || !ok_ptr(kFacade)) return 0;
+    void *mgr = rd_p((uint64_t)kFacade + o_pm);
+    if (!ok_ptr(mgr)) return 0;
+    void *list = rd_p((uint64_t)mgr + 0x10);
+    size_t sz = rd_z((uint64_t)mgr + 0x18);
+    if (!ok_ptr(list) || sz == 0 || sz > 120) return 0;
+    int n = 0;
+    int myT = o_team ? rd_i((uint64_t)lp + o_team) : -1;
+    for (size_t i = 0; i < sz && n < max; i++) {
+        void *p = rd_p((uint64_t)list + 0x20 + i * 8);
+        if (!ok_ptr(p) || p == lp) continue;
+        if (o_team && rd_i((uint64_t)p + o_team) == myT) continue;
+        if (hp_of(p) <= 0) continue;
+        out[n++] = p;
+    }
+    return n;
+}
+
+static V3 rot_to(V3 a, V3 b) {
+    V3 r;
+    float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    r.x = -atan2f(dy, sqrtf(dx*dx + dz*dz)) * 180.f / M_PI;
+    r.y =  atan2f(dx, dz) * 180.f / M_PI;
+    r.z = 0;
+    return r;
+}
+
+static void aimkill(void) {
+    if (busy || !rdy) return;
+    busy = YES;
+    void *lp = local();
+    V3 me;
+    if (!lp || !pos_of(lp, &me)) { busy = NO; return; }
+
+    void *e[40];
+    int n = enemies(lp, e, 40);
+    void *best = NULL;
+    float bd = g360 ? 200.f : 80.f;
+    for (int i = 0; i < n; i++) {
+        V3 t;
+        if (!pos_of(e[i], &t)) continue;
+        float dx = t.x - me.x, dy = t.y - me.y, dz = t.z - me.z;
+        float d = sqrtf(dx*dx + dy*dy + dz*dz);
+        if (d < bd) { bd = d; best = e[i]; }
+    }
+    if (best) {
+        V3 tp;
+        if (pos_of(best, &tp)) {
+            f_setAim(lp, rot_to(me, tp));
+            double now = CACurrentMediaTime();
+            if (m_fire && ok_ptr(m_fire) && now - lastFire > 0.12) {
+                lastFire = now;
+                ((void(*)(void*))m_fire)(lp);
             }
-            NSIndexSet *dead = [self.targets indexesOfObjectsPassingTest:^BOOL(VNTarget *t, NSUInteger i, BOOL *stop) {
-                return now - t.seen > 2.5;
-            }];
-            [self.targets removeObjectsAtIndexes:dead];
-        }
-        self.busy = NO;
-    });
-}
-- (void)process:(CGImageRef)img {
-    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
-    if (w < 32 || h < 32) { dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; }); return; }
-
-    NSMutableData *buf = [NSMutableData dataWithLength:w * h * 4];
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate((void *)buf.mutableBytes, w, h, 8, w * 4, cs,
-        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(cs);
-    if (!ctx) { dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; }); return; }
-    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
-    CGContextRelease(ctx);
-
-    const uint8_t *px = (const uint8_t *)buf.bytes;
-    uint8_t *mask = (uint8_t *)calloc(w * h, 1);
-    if (!mask) { dispatch_async(dispatch_get_main_queue(), ^{ self.busy = NO; }); return; }
-
-    for (size_t y = (size_t)(h * 0.10); y < (size_t)(h * 0.78); y += 2) {
-        for (size_t x = (size_t)(w * 0.06); x < (size_t)(w * 0.94); x += 2) {
-            const uint8_t *p = px + (y * w + x) * 4;
-            uint8_t r = p[0], g = p[1], b = p[2];
-            if (r > 145 && r > g * 1.65 + 25 && r > b * 1.4 + 20 && g < 150) mask[y * w + x] = 1;
         }
     }
+    busy = NO;
+}
 
-    NSMutableArray<VNTarget *> *found = [NSMutableArray new];
-    int *stack = (int *)malloc(w * h * sizeof(int));
-    for (size_t y = 0; y < h && stack; y += 2) {
-        for (size_t x = 0; x < w; x += 2) {
-            size_t seed = y * w + x;
-            if (!mask[seed]) continue;
-            mask[seed] = 0;
-            int top = 0; stack[top++] = (int)seed;
-            size_t minX = x, maxX = x, minY = y, maxY = y, cnt = 0;
-            while (top > 0 && cnt < 6000) {
-                int v = stack[--top];
-                size_t pxx = (size_t)v % w, pyy = (size_t)v / w;
-                minX = MIN(minX, pxx); maxX = MAX(maxX, pxx);
-                minY = MIN(minY, pyy); maxY = MAX(maxY, pyy);
-                cnt++;
-                for (int dy = -2; dy <= 2; dy += 2) {
-                    for (int dx = -2; dx <= 2; dx += 2) {
-                        long nx = (long)pxx + dx, ny = (long)pyy + dy;
-                        if (nx < 0 || ny < 0 || nx >= (long)w || ny >= (long)h) continue;
-                        size_t ii = (size_t)ny * w + (size_t)nx;
-                        if (mask[ii] && top < (int)(w * h)) { mask[ii] = 0; stack[top++] = (int)ii; }
-                    }
-                }
-            }
-            CGFloat bw = (CGFloat)(maxX - minX + 2), bh = (CGFloat)(maxY - minY + 2);
-            if (cnt >= 3 && bw >= 2 && bh >= 2 && bw < w * 0.20 && bh < h * 0.13 && bw / bh > 0.25) {
-                CGFloat fw = MAX(bw * 1.8, 15), fh = MAX(bh * 7.0, 38);
-                VNTarget *t = [VNTarget new];
-                t.box = CGRectMake(minX + bw / 2 - fw / 2, maxY + bh - fh, fw, fh);
-                t.live = YES;
-                [found addObject:t];
-            }
+static void render(void) {
+    void *lp = local();
+    if (!lp || !ok_ptr(f_w2s)) return;
+    void *cam = f_mainCam ? f_mainCam() : NULL;
+    if (!ok_ptr(cam)) return;
+    void *e[40];
+    int n = enemies(lp, e, 40);
+    NSMutableSet *used = [NSMutableSet new];
+    for (int i = 0; i < n; i++) {
+        V3 f, h;
+        if (!pos_of(e[i], &f)) continue;
+        h = f; h.y += 1.75f;
+        V3 sf = f_w2s(cam, f);
+        V3 sh = f_w2s(cam, h);
+        if (sf.z < 0 || sh.z < 0) continue;
+        float hh = fabsf(sf.y - sh.y);
+        if (hh < 8 || hh > 900) continue;
+        float ww = hh * 0.55f;
+        NSNumber *key = [NSNumber numberWithUnsignedLongLong:(uintptr_t)e[i]];
+        NSMutableDictionary *d = [gViews objectForKey:key];
+        if (!d) {
+            d = [NSMutableDictionary new];
+            CAShapeLayer *b = [CAShapeLayer layer];
+            b.strokeColor = UIColor.greenColor.CGColor;
+            b.fillColor = UIColor.clearColor.CGColor;
+            b.lineWidth = 1.5;
+            [espWin.layer addSublayer:b];
+            CALayer *hb = [CALayer layer];
+            hb.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6].CGColor;
+            [espWin.layer addSublayer:hb];
+            CALayer *hf = [CALayer layer];
+            [espWin.layer addSublayer:hf];
+            [d setObject:b forKey:@"b"];
+            [d setObject:hb forKey:@"hb"];
+            [d setObject:hf forKey:@"hf"];
+            [gViews setObject:d forKey:key];
         }
+        CGRect r = CGRectMake(sh.x - ww/2, sh.y, ww, hh);
+        CAShapeLayer *bl = [d objectForKey:@"b"];
+        bl.path = [UIBezierPath bezierPathWithRect:r].CGPath;
+        float hp = hp_of(e[i]);
+        float bh = hh * (hp / 100.f);
+        CALayer *hbg = [d objectForKey:@"hb"];
+        hbg.frame = CGRectMake(r.origin.x - 5, r.origin.y, 3, hh);
+        CALayer *hfl = [d objectForKey:@"hf"];
+        hfl.frame = CGRectMake(r.origin.x - 5, r.origin.y + (hh - bh), 3, bh);
+        hfl.backgroundColor = (hp > 50 ? UIColor.greenColor : hp > 25 ? UIColor.yellowColor : UIColor.redColor).CGColor;
+        [used addObject:key];
     }
-    free(stack);
-    free(mask);
-
-    BOOL any = found.count > 0;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.anyPixel = self.anyPixel || any;
-        self.frames++;
-    });
-    [self publish:found];
-}
-
-- (UIView *)gameView {
-    UIApplication *app = UIApplication.sharedApplication;
-    if (app.applicationState != UIApplicationStateActive) return nil;
-    for (UIWindow *w in app.windows) {
-        if (w.hidden || w.alpha < 0.01) continue;
-        if (w.windowLevel != UIWindowLevelNormal) continue;
-        if (w.bounds.size.width < 300) continue;
-        if (@available(iOS 13.0, *)) {
-            if (w.windowScene && w.windowScene.activationState != UISceneActivationStateForegroundActive) continue;
-        }
-        return w.rootViewController.view;
+    NSArray *keys = [gViews allKeys];
+    for (NSNumber *k in keys) {
+        if ([used containsObject:k]) continue;
+        NSDictionary *d = [gViews objectForKey:k];
+        [[d objectForKey:@"b"] removeFromSuperlayer];
+        [[d objectForKey:@"hb"] removeFromSuperlayer];
+        [[d objectForKey:@"hf"] removeFromSuperlayer];
+        [gViews removeObjectForKey:k];
     }
-    return nil;
-}
-
-- (void)capture:(UIView *)src {
-    if (self.busy || !src || !src.window || src.bounds.size.width < 100) return;
-    if (CACurrentMediaTime() - self.startedAt < 2.0) return;
-
-    self.busy = YES;
-    @try {
-        CGFloat sc = self.outSize.width / src.bounds.size.width;
-        CGSize size = CGSizeMake(floor(src.bounds.size.width * sc), floor(src.bounds.size.height * sc));
-        if (size.width < 32 || size.height < 32) { self.busy = NO; return; }
-
-        UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat defaultFormat];
-        f.scale = 1; f.opaque = YES;
-        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:size format:f];
-        UIImage *snap = [r imageWithActions:^(UIGraphicsImageRendererContext *c) {
-            [src drawViewHierarchyInRect:(CGRect){CGPointZero, size} afterScreenUpdates:NO];
-        }];
-        if (!snap.CGImage) { self.busy = NO; self.frameOK = NO; return; }
-        self.frameOK = YES;
-
-        CGImageRef copy = CGImageCreateCopy(snap.CGImage);
-        if (!copy) { self.busy = NO; return; }
-        dispatch_async(self.queue, ^{
-            @autoreleasepool {
-                [self process:copy];
-                CGImageRelease(copy);
-            }
-        });
-    } @catch (NSException *e) {
-        self.busy = NO;
-    }
-}
-
-- (void)start {
-    if (self.timer) return;
-    self.startedAt = CACurrentMediaTime();
-    self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(self.timer, DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC, 35 * NSEC_PER_MSEC);
-    __weak VNVision *weak = self;
-    dispatch_source_set_event_handler(self.timer, ^{
-        VNVision *s = weak; if (!s) return;
-        UIView *v = [s gameView];
-        if (v) [s capture:v];
-    });
-    dispatch_resume(self.timer);
-}
-- (void)stop {
-    if (!self.timer) return;
-    dispatch_source_cancel(self.timer);
-    self.timer = nil;
-    self.busy = NO;
-    @synchronized (self) { [self.targets removeAllObjects]; }
-}
-@end
-
-// =====================================================================
-// ============================= OVERLAY ===============================
-// =====================================================================
-
-@interface VNOverlay : UIView
-@property (nonatomic, assign) BOOL showCross;
-@end
-@implementation VNOverlay
-- (void)drawRect:(CGRect)rect {
-    CGPoint ch = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
-    if (self.showCross) {
-        [[UIColor colorWithRed:0.25 green:1 blue:0.65 alpha:0.9] setStroke];
-        UIBezierPath *p = [UIBezierPath bezierPath]; p.lineWidth = 1.5;
-        CGFloat gap = 4, len = 10;
-        [p moveToPoint:CGPointMake(ch.x - gap - len, ch.y)]; [p addLineToPoint:CGPointMake(ch.x - gap, ch.y)];
-        [p moveToPoint:CGPointMake(ch.x + gap, ch.y)]; [p addLineToPoint:CGPointMake(ch.x + gap + len, ch.y)];
-        [p moveToPoint:CGPointMake(ch.x, ch.y - gap - len)]; [p addLineToPoint:CGPointMake(ch.x, ch.y - gap)];
-        [p moveToPoint:CGPointMake(ch.x, ch.y + gap)]; [p addLineToPoint:CGPointMake(ch.x, ch.y + gap + len)];
-        [p stroke];
-    }
-    for (VNTarget *t in VNVision.shared.snap) {
-        UIColor *col = t.live ? UIColor.redColor : UIColor.orangeColor;
-        [col setStroke];
-        UIBezierPath *b = [UIBezierPath bezierPathWithRect:t.box];
-        b.lineWidth = t.live ? 1.7 : 1.0;
-        if (!t.live) {
-            CGFloat dash[2] = {4, 4};
-            [b setLineDash:dash count:2 phase:0];
-        }
-        [b stroke];
-        CGPoint head = CGPointMake(CGRectGetMidX(t.box), CGRectGetMinY(t.box));
-        [[col colorWithAlphaComponent:0.5] setStroke];
-        UIBezierPath *ln = [UIBezierPath bezierPath];
-        [ln moveToPoint:ch]; [ln addLineToPoint:head]; ln.lineWidth = 0.7; [ln stroke];
-    }
-}
-@end
-
-// =====================================================================
-// ============================== ESTADO ===============================
-// =====================================================================
-
-static BOOL gAim = NO, gSend = NO, gTake = NO, gBox = NO, gRapid = NO;
-static CGFloat gSmooth = 0.35;
-static BOOL gTouchSeen = NO;
-
-static BOOL okAim = NO;
-static BOOL okFire = NO;
-
-static UIWindow *menuWin, *overWin;
-static UIView *panel;
-static VNOverlay *overlay;
-static UILabel *stLbl, *infoLbl, *smoothLbl;
-static UIView *page[3];
-static UIButton *tabBtn[3];
-static NSTimeInterval flashUntil = 0;
-static int gTab = 0, gTick = 0;
-
-static void flash(NSString *s, BOOL good) {
-    if (!stLbl) return;
-    stLbl.text = s;
-    stLbl.textColor = good ? UIColor.greenColor : UIColor.redColor;
-    flashUntil = CACurrentMediaTime() + 2.5;
-}
-
-static void select_tab(int t) {
-    gTab = t;
-    for (int i = 0; i < 3; i++) {
-        page[i].hidden = (i != t);
-        tabBtn[i].backgroundColor = (i == t) ? UIColor.greenColor : [UIColor colorWithWhite:0.18 alpha:1];
-        [tabBtn[i] setTitleColor:(i == t) ? UIColor.blackColor : UIColor.whiteColor forState:UIControlStateNormal];
-    }
-}
-
-static UIButton *mkToggle(CGRect f, NSString *title, BOOL *flag, BOOL *ok, NSString *fail) {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = f;
-    b.titleLabel.font = [UIFont boldSystemFontOfSize:10];
-    b.titleLabel.adjustsFontSizeToFitWidth = YES;
-    [b setTitle:title forState:UIControlStateNormal];
-    b.backgroundColor = [UIColor colorWithWhite:0.17 alpha:1];
-    b.layer.cornerRadius = 6;
-    b.layer.borderWidth = 1;
-    b.layer.borderColor = [UIColor colorWithWhite:0.3 alpha:1].CGColor;
-    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [b addAction:[UIAction actionWithHandler:^(UIAction *a) {
-        if (!*ok) { flash(fail, NO); return; }
-        *flag = !*flag;
-        b.backgroundColor = *flag ? UIColor.greenColor : [UIColor colorWithWhite:0.17 alpha:1];
-        [b setTitleColor:*flag ? UIColor.blackColor : UIColor.whiteColor forState:UIControlStateNormal];
-        flash([NSString stringWithFormat:@"%@: %@", title, *flag ? @"ON" : @"OFF"], YES);
-    }] forControlEvents:UIControlEventTouchUpInside];
-    return b;
-}
-
-static void collapse(BOOL c) {
-    CGRect f = menuWin.frame;
-    f.size.height = c ? 32 : 330;
-    menuWin.frame = f;
-    panel.frame = menuWin.bounds;
-    for (UIView *v in panel.subviews) {
-        if (v.tag == 99) continue;
-        v.hidden = c;
-    }
-    if (!c) for (int i = 0; i < 3; i++) page[i].hidden = (i != gTab);
-}
-
-static NSString *info_text(void) {
-    return [NSString stringWithFormat:
-            @"VISION: %@\n"
-            @"ENGINE: %@\n"
-            @"FRAMES: %lu\n"
-            @"TARGETS: %lu\n"
-            @"TOUCH HOOK: %@\n"
-            @"\n"
-            @"AIM: %@\n"
-            @"FIRE: %@\n"
-            @"SMOOTH: %.2f",
-            okAim ? @"OK" : @"FAIL",
-            VNVision.shared.running ? @"RUNNING" : @"STOPPED",
-            (unsigned long)VNVision.shared.frames,
-            (unsigned long)VNVision.shared.snap.count,
-            gTouchSeen ? @"OK" : @"IDLE",
-            okAim ? @"OK" : @"FAIL",
-            okFire ? @"OK" : @"WAIT",
-            gSmooth];
 }
 
 static void tick(void) {
-    gTick++;
-
-    BOOL want = gAim || gSend || gTake || gBox;
-    if (want && !VNVision.shared.running) [VNVision.shared start];
-    if (!want && VNVision.shared.running) [VNVision.shared stop];
-
-    if ((gTick % 30) == 0) {
-        VNVision *v = VNVision.shared;
-        okAim = v.frameOK && v.frames > 0;
-        okFire = okAim && gTouchSeen;
-    }
-    if (CACurrentMediaTime() > flashUntil && stLbl) {
-        stLbl.textColor = UIColor.lightGrayColor;
-        stLbl.text = want
-            ? (okAim ? [NSString stringWithFormat:@"VISION OK - %lu TARGETS", (unsigned long)VNVision.shared.snap.count]
-                     : @"VISION STARTING...")
-            : @"IDLE - TODO APAGADO";
-    }
-    if (infoLbl && gTab == 2 && (gTick % 10) == 0) infoLbl.text = info_text();
-    if (smoothLbl && (gTick % 10) == 0)
-        smoothLbl.text = [NSString stringWithFormat:@"SMOOTH: %.2f", gSmooth];
-
-    if (overlay) {
-        overlay.showCross = gBox;
-        overWin.hidden = !gBox;
-        if (gBox) [overlay setNeedsDisplay];
-    }
+    if (!rdy) return;
+    stLbl.text = gStatus;
+    if (gAim) aimkill();
+    if (gEsp) render();
 }
 
-// =====================================================================
-// ============================== HOOKS ================================
-// =====================================================================
-
-static NSMutableDictionary *gStarts, *gPrev;
-static BOOL gReplaying;
-
-static CGFloat vnclamp(CGFloat v, CGFloat lo, CGFloat hi) { return MIN(MAX(v, lo), hi); }
-
-static VNTarget *nearest(CGPoint from, CGFloat radius) {
-    VNTarget *best = nil; CGFloat bd = radius;
-    for (VNTarget *t in VNVision.shared.snap) {
-        CGPoint head = CGPointMake(CGRectGetMidX(t.box), CGRectGetMinY(t.box) + t.box.size.height * 0.16);
-        CGFloat d = hypot(head.x - from.x, head.y - from.y);
-        if (d < bd) { bd = d; best = t; }
-    }
-    return best;
+static void toggle(UIButton *b, BOOL *flag) {
+    *flag = !*flag;
+    b.backgroundColor = *flag ? UIColor.greenColor : UIColor.whiteColor;
 }
 
-%hook UITouch
-- (CGPoint)locationInView:(UIView *)view {
-    CGPoint pt = %orig;
-    if (!gAim && !gSend && !gTake) return pt;
-    if (!view || view.bounds.size.width < 100) return pt;
+__attribute__((constructor)) static void init(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        resolve();
+        gViews = [NSMutableDictionary new];
+        UIWindowScene *sc = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+            if ([s isKindOfClass:UIWindowScene.class]) { sc = (UIWindowScene*)s; break; }
+        if (!sc) return;
 
-    UIWindow *win = view.window;
-    if (win && (win == menuWin || win == overWin)) return pt;
+        espWin = [[UIWindow alloc] initWithWindowScene:sc];
+        espWin.windowLevel = UIWindowLevelAlert + 1;
+        espWin.backgroundColor = UIColor.clearColor;
+        espWin.rootViewController = [UIViewController new];
+        espWin.userInteractionEnabled = NO;
+        espWin.hidden = NO;
 
-    @try {
-        NSValue *key = [NSValue valueWithNonretainedObject:self];
-        if (!gStarts) { gStarts = [NSMutableDictionary new]; gPrev = [NSMutableDictionary new]; }
+        menuWin = [[UIWindow alloc] initWithWindowScene:sc];
+        menuWin.windowLevel = UIWindowLevelAlert + 2;
+        menuWin.backgroundColor = UIColor.clearColor;
+        menuWin.frame = CGRectMake(10, 100, 190, 150);
+        UIViewController *vc = [UIViewController new];
+        menuWin.rootViewController = vc;
+        menuWin.hidden = NO;
 
-        if (self.phase == UITouchPhaseBegan) {
-            gTouchSeen = YES;
-            gStarts[key] = @(self.timestamp);
-            gPrev[key] = [NSValue valueWithCGPoint:pt];
-            return pt;
+        stLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 190, 20)];
+        stLbl.font = [UIFont monospacedSystemFontOfSize:8 weight:UIFontWeightRegular];
+        stLbl.textColor = UIColor.yellowColor;
+        stLbl.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7];
+        [vc.view addSubview:stLbl];
+
+        NSArray *t = @[@"AIM", @"360", @"ESP"];
+        for (int i = 0; i < 3; i++) {
+            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+            b.frame = CGRectMake(0, 24 + i * 32, 90, 28);
+            [b setTitle:[t objectAtIndex:i] forState:UIControlStateNormal];
+            b.backgroundColor = UIColor.whiteColor;
+            [vc.view addSubview:b];
         }
-        if (self.phase == UITouchPhaseEnded || self.phase == UITouchPhaseCancelled) {
-            [gStarts removeObjectForKey:key];
-            [gPrev removeObjectForKey:key];
-            return pt;
-        }
+        UIButton *b0 = [[vc.view subviews] objectAtIndex:1];
+        UIButton *b1 = [[vc.view subviews] objectAtIndex:2];
+        UIButton *b2 = [[vc.view subviews] objectAtIndex:3];
+        [b0 addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(b0, &gAim); }] forControlEvents:UIControlEventTouchUpInside];
+        [b1 addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(b1, &g360); }] forControlEvents:UIControlEventTouchUpInside];
+        [b2 addAction:[UIAction actionWithHandler:^(UIAction *a){ toggle(b2, &gEsp); }] forControlEvents:UIControlEventTouchUpInside];
 
-        NSArray *snap = VNVision.shared.snap;
-        if (snap.count == 0) return pt;
-
-        NSValue *pv = gPrev[key];
-        CGPoint prev = pv ? pv.CGPointValue : pt;
-        CGFloat dx = pt.x - prev.x, dy = pt.y - prev.y;
-        CGPoint ch = CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds));
-
-        CGFloat radius = gTake ? 120 : (gSend ? 220 : 180);
-        CGFloat strength = gTake ? 0.85 : (gSend ? 0.95 : vnclamp(gSmooth, 0.08, 1));
-
-        if (hypot(dx, dy) > 0.05) {
-            VNTarget *t = nearest(ch, radius);
-            if (t) {
-                CGPoint head = CGPointMake(CGRectGetMidX(t.box), CGRectGetMinY(t.box) + t.box.size.height * 0.16);
-                dx += (ch.x - head.x) * strength;
-                dy += (ch.y - head.y) * strength;
-            }
-        }
-        pt = CGPointMake(prev.x + dx, prev.y + dy);
-        gPrev[key] = [NSValue valueWithCGPoint:pt];
-    } @catch (NSException *e) {
-    }
-    return pt;
-}
-%end
-
-%hook UIApplication
-- (void)sendEvent:(UIEvent *)event {
-    BOOL rapid = gRapid && (gSend || gAim);
-    if (gReplaying || !rapid || event.type != UIEventTypeTouches) { %orig; return; }
-
-    NSMutableArray<UITouch *> *ending = [NSMutableArray new];
-    for (UITouch *t in event.allTouches) {
-        if (t.phase == UITouchPhaseEnded) [ending addObject:t];
-    }
-    %orig;
-    if (!ending.count) return;
-
-    dispatch_async(dispatch_get_main_queue(), ^{
-        gReplaying = YES;
-        @try {
-            for (UITouch *t in ending) {
-                for (int i = 0; i < 5; i++) {
-                    [t setValue:@(UITouchPhaseBegan) forKey:@"phase"];
-                    [t setValue:@(CACurrentMediaTime()) forKey:@"timestamp"];
-                    [self sendEvent:event];
-                    [t setValue:@(UITouchPhaseEnded) forKey:@"phase"];
-                    [t setValue:@(CACurrentMediaTime()) forKey:@"timestamp"];
-                    [self sendEvent:event];
-                }
-            }
-        } @catch (NSException *e) {
-        } @finally { gReplaying = NO; }
-    });
-}
-%end
-
-// =====================================================================
-// =============================== UI ==================================
-// =====================================================================
-
-@interface VNDrag : NSObject @end
-@implementation VNDrag
-- (void)pan:(UIPanGestureRecognizer *)g {
-    UIView *w = g.view.window; if (!w) return;
-    CGPoint t = [g translationInView:w.superview];
-    w.center = CGPointMake(w.center.x + t.x, w.center.y + t.y);
-    [g setTranslation:CGPointZero inView:w.superview];
-}
-@end
-static VNDrag *gDrag;
-
-static UIWindow *mkWindow(UIWindowScene *sc, CGRect f, UIWindowLevel lvl) {
-    UIWindow *w = [[UIWindow alloc] initWithWindowScene:sc];
-    w.frame = f; w.windowLevel = lvl; w.backgroundColor = UIColor.clearColor;
-    w.rootViewController = [UIViewController new];
-    w.rootViewController.view.backgroundColor = UIColor.clearColor;
-    w.hidden = NO;
-    return w;
-}
-
-static void build(UIWindowScene *sc) {
-    overlay = [[VNOverlay alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    overlay.backgroundColor = UIColor.clearColor;
-    overlay.opaque = NO;
-    overlay.userInteractionEnabled = NO;
-    overlay.contentMode = UIViewContentModeRedraw;
-    overWin = mkWindow(sc, UIScreen.mainScreen.bounds, UIWindowLevelAlert);
-    overWin.userInteractionEnabled = NO;
-    [overWin.rootViewController.view addSubview:overlay];
-    overWin.hidden = YES;
-
-    menuWin = mkWindow(sc, CGRectMake(14, 80, 280, 330), UIWindowLevelAlert + 2);
-    panel = [[UIView alloc] initWithFrame:menuWin.bounds];
-    panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.94];
-    panel.layer.cornerRadius = 12;
-    panel.layer.borderWidth = 1;
-    panel.layer.borderColor = [UIColor colorWithWhite:0.25 alpha:1].CGColor;
-    panel.clipsToBounds = YES;
-    [menuWin.rootViewController.view addSubview:panel];
-
-    UIView *head = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 280, 32)];
-    head.backgroundColor = [UIColor colorWithWhite:0.13 alpha:1];
-    head.tag = 99;
-    [panel addSubview:head];
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(10, 0, 200, 32)];
-    title.text = @"VENICE  //  VISION";
-    title.font = [UIFont boldSystemFontOfSize:12];
-    title.textColor = UIColor.greenColor;
-    [head addSubview:title];
-    UIButton *min = [UIButton buttonWithType:UIButtonTypeSystem];
-    min.frame = CGRectMake(240, 2, 32, 28);
-    [min setTitle:@"_" forState:UIControlStateNormal];
-    [min setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [min addAction:[UIAction actionWithHandler:^(UIAction *a){ collapse(menuWin.frame.size.height > 40); }]
-        forControlEvents:UIControlEventTouchUpInside];
-    [head addSubview:min];
-    gDrag = [VNDrag new];
-    [head addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:gDrag action:@selector(pan:)]];
-
-    NSArray *tabs = @[@"AIMBOT", @"AIMKILL", @"INFO"];
-    for (int i = 0; i < 3; i++) {
-        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-        b.frame = CGRectMake(8 + i * 90, 36, 84, 26);
-        [b setTitle:tabs[i] forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont boldSystemFontOfSize:10];
-        b.layer.cornerRadius = 6;
-        b.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
-        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        [b addAction:[UIAction actionWithHandler:^(UIAction *a){ select_tab(i); }]
-            forControlEvents:UIControlEventTouchUpInside];
-        [panel addSubview:b];
-        tabBtn[i] = b;
-    }
-
-    CGRect cf = CGRectMake(8, 68, 264, 216);
-
-    page[0] = [[UIView alloc] initWithFrame:cf];
-    [panel addSubview:page[0]];
-    [page[0] addSubview:mkToggle(CGRectMake(0, 0, 128, 28), @"AIMBOT", &gAim, &okAim, @"AIMBOT: FAILED TO INJECT")];
-    [page[0] addSubview:mkToggle(CGRectMake(136, 0, 128, 28), @"TARGET BOX", &gBox, &okAim, @"BOX: FAILED TO INJECT")];
-    smoothLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 36, 264, 16)];
-    smoothLbl.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
-    smoothLbl.textColor = UIColor.lightGrayColor;
-    smoothLbl.text = @"SMOOTH: 0.35";
-    [page[0] addSubview:smoothLbl];
-    UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(0, 54, 264, 24)];
-    sl.minimumValue = 0.08f; sl.maximumValue = 1.0f; sl.value = (float)gSmooth;
-    sl.minimumTrackTintColor = UIColor.greenColor;
-    [sl addAction:[UIAction actionWithHandler:^(UIAction *a) {
-        gSmooth = ((UISlider *)a.sender).value;
-    }] forControlEvents:UIControlEventValueChanged];
-    [page[0] addSubview:sl];
-    UILabel *n0 = [[UILabel alloc] initWithFrame:CGRectMake(0, 86, 264, 90)];
-    n0.numberOfLines = 0; n0.font = [UIFont systemFontOfSize:9];
-    n0.textColor = [UIColor colorWithWhite:0.6 alpha:1];
-    n0.text = @"Corrige el arrastre de cámara hacia el enemigo más cercano a la mira (radio 180 pt).\n\nBajo = suave y natural. Alto = casi lock. TARGET BOX dibuja cajas y la cruz.";
-    [page[0] addSubview:n0];
-
-    page[1] = [[UIView alloc] initWithFrame:cf];
-    [panel addSubview:page[1]];
-    [page[1] addSubview:mkToggle(CGRectMake(0, 0, 128, 28), @"AIMKILL SEND", &gSend, &okFire, @"SEND: FAILED TO INJECT")];
-    [page[1] addSubview:mkToggle(CGRectMake(136, 0, 128, 28), @"AIMKILL TAKE", &gTake, &okFire, @"TAKE: FAILED TO INJECT")];
-    [page[1] addSubview:mkToggle(CGRectMake(0, 34, 264, 28), @"RAPID FIRE", &gRapid, &okFire, @"RAPID: FAILED TO INJECT")];
-    UILabel *n1 = [[UILabel alloc] initWithFrame:CGRectMake(0, 70, 264, 120)];
-    n1.numberOfLines = 0; n1.font = [UIFont systemFontOfSize:9];
-    n1.textColor = [UIColor colorWithWhite:0.6 alpha:1];
-    n1.text = @"SEND - agresivo: lock al 0.95, radio 220, y RAPID FIRE repite el toque 5 veces al soltar.\n\nTAKE - preciso: lock al 0.85, radio 120, un disparo por arrastre sin repetición.\n\nRAPID FIRE también funciona con AIMBOT.";
-    [page[1] addSubview:n1];
-
-    page[2] = [[UIView alloc] initWithFrame:cf];
-    [panel addSubview:page[2]];
-    infoLbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 264, 200)];
-    infoLbl.numberOfLines = 0;
-    infoLbl.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightRegular];
-    infoLbl.textColor = UIColor.whiteColor;
-    [page[2] addSubview:infoLbl];
-
-    stLbl = [[UILabel alloc] initWithFrame:CGRectMake(8, 292, 264, 30)];
-    stLbl.numberOfLines = 2;
-    stLbl.font = [UIFont monospacedSystemFontOfSize:8 weight:UIFontWeightRegular];
-    stLbl.textColor = UIColor.lightGrayColor;
-    stLbl.text = @"IDLE - TODO APAGADO";
-    [panel addSubview:stLbl];
-
-    select_tab(0);
-}
-
-static void try_build(int attempt) {
-    if (menuWin) return;
-    UIWindowScene *sc = nil;
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-            if (![s isKindOfClass:UIWindowScene.class]) continue;
-            if (s.activationState != UISceneActivationStateForegroundActive) continue;
-            sc = (UIWindowScene *)s;
-            break;
-        }
-    }
-    if (sc) {
-        build(sc);
-        [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *t){ tick(); }];
-        return;
-    }
-    if (attempt < 10) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            try_build(attempt + 1);
-        });
-    }
-}
-
-__attribute__((constructor)) static void vn_init(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 14 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        NSString *bid = NSBundle.mainBundle.bundleIdentifier;
-        if (![bid isEqualToString:@"com.dts.freefireth"] && ![bid isEqualToString:@"com.dts.freefiremax"]) return;
-        try_build(0);
+        [NSTimer scheduledTimerWithTimeInterval:1.0/60 repeats:YES block:^(NSTimer *tm){ tick(); }];
     });
 }
