@@ -10,12 +10,10 @@
 
 typedef struct { float x, y, z; } V3;
 
-static inline BOOL ok_ptr(void *p) {
-    uintptr_t v = (uintptr_t)p;
-    return v > 0x100000000ULL && v < 0x400000000ULL;
-}
+#define ok_ptr(p) (((uintptr_t)(p)) > 0x100000000ULL && ((uintptr_t)(p)) < 0x400000000ULL)
 static inline BOOL rmem(uint64_t a, void *b, size_t n) {
-    vm_size_t o = 0;
+ 
+vm_size_t o = 0;
     return vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n, (vm_address_t)b, &o) == KERN_SUCCESS && o == n;
 }
 static inline BOOL wmem(uint64_t a, const void *b, size_t n) {
